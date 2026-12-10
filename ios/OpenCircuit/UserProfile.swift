@@ -682,6 +682,17 @@ struct UserProfileSettingsView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            // MARK: 小 G 健康同步（GatewayHealthUpload）
+            Section("小 G 健康同步") {
+                NavigationLink {
+                    GatewayHealthSyncView()
+                } label: {
+                    Label("小 G 健康同步", systemImage: "heart.text.square")
+                }
+                Text("把已同步到本机的戒指数据增量上传到你自己的 VPS，供小 G 看见；关闭则完全不发出请求。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+
             // MARK: About / legal (#100 rebrand, #101 privacy)
             Section("About") {
                 LabeledContent("App", value: "OpenCircuit")

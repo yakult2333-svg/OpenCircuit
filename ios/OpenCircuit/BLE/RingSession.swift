@@ -1848,6 +1848,8 @@ final class RingSession: NSObject {
             return
         }
         storedMetricSamples += ingested.count
+        // 小 G 健康同步：样本已落库，通知上传器（防抖合并；上传失败绝不影响同步本身）
+        if !ingested.isEmpty { GatewayHealthUpload.shared.syncSoon() }
         // TEMP DIAGNOSTIC (HR-not-recording investigation): how many of the samples HANDED to
         // ingest actually came back as stored. Paired with `hr-diag` above — if `hrSamplesPreIngest`
         // was >0 but `hrIngested` here is 0, `ingest`'s cursor/plausibility gate is still rejecting
@@ -2313,6 +2315,8 @@ final class RingSession: NSObject {
         // now hold — see below. Runs here because this is the one function every commit path and
         // every re-stage passes through, and it is the moment the archive is at its widest.
         rederiveEditedNightProvenance(store: localStore)
+        // 小 G 健康同步：夜间摘要（含后续修订）已落库，通知上传器
+        GatewayHealthUpload.shared.syncSoon()
         // Steps are accumulated live in didUpdateValue (addDailySteps) — nothing to do here.
     }
 

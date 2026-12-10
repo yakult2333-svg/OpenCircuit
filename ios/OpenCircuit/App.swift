@@ -76,6 +76,8 @@ struct OpenCircuitApp: App {
                     RingAlarmController.shared.evaluate(session: RingScanner.shared.session)
                 }
                 RingAlarmController.shared.refreshBackupNotification()
+                // 小 G 健康同步：回到前台时补传尚未被服务器确认的数据（断网重试点之一）
+                GatewayHealthUpload.shared.syncSoon()
                 return
             }
             guard phase == .background else { return }
