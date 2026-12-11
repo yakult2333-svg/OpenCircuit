@@ -219,10 +219,16 @@ struct ContentView: View {
         if case .connected = scanner.state { return true } else { return false }
     }
 
+    // Xcode 26 could not type-check the original single ~40-modifier chain in `body` in time;
+    // it is split into these stages verbatim (same modifiers, same order).
     var body: some View {
-        // Five-tab bottom navigation. Each tab wraps its own NavigationStack; the app-level lifecycle
-        // (launch tasks, foreground refresh, Health flush, alerts, battery, onboarding) is attached to
-        // the TabView below so it runs regardless of which tab is active — exactly once, not per tab.
+        appHooksC(appHooksB(appHooksA(tabRoot)))
+    }
+
+    // Five-tab bottom navigation. Each tab wraps its own NavigationStack; the app-level lifecycle
+    // (launch tasks, foreground refresh, Health flush, alerts, battery, onboarding) is attached to
+    // the TabView below so it runs regardless of which tab is active — exactly once, not per tab.
+    private var tabRoot: some View {
         TabView(selection: $selectedTab) {
             todayTab
                 .tabItem { Label("Today", systemImage: "house.fill") }
@@ -267,6 +273,10 @@ struct ContentView: View {
             }
         }
 #endif
+    }
+
+    private func appHooksA(_ content: some View) -> some View {
+        content
             // Shared trends cache: load once, then refresh on foreground return and after each sync.
             // Every hook goes through `TrendsRefreshPolicy` — at a cold launch `.task` and
             // `scenePhase == .active` both fire within a frame or two of each other, and one load
@@ -341,6 +351,10 @@ struct ContentView: View {
                 DemoData.seedIfRequested(modelContext)
 #endif
             }
+    }
+
+    private func appHooksB(_ content: some View) -> some View {
+        content
             // First-run onboarding (#103): full-screen on first launch only, until completed/skipped.
             .fullScreenCover(isPresented: Binding(
                 get: { !onboardingCompleted },
@@ -491,6 +505,10 @@ struct ContentView: View {
                     maybeAutoSyncOnReady()
                 }
             }
+    }
+
+    private func appHooksC(_ content: some View) -> some View {
+        content
             .sheet(isPresented: $showCalibration, onDismiss: {
                 Task { await calibration.refreshLatestEstimateIfNeeded(minInterval: 2) }
             }) {
