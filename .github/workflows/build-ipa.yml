@@ -44,5 +44,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: OpenCircuit-unsigned-ipa
-          path: OpenCircuit-unsigned.ipa
+          path: ios/OpenCircuit-unsigned.ipa
+          if-no-files-found: error
           retention-days: 14
