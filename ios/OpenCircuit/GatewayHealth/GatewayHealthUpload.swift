@@ -174,7 +174,8 @@ final class GatewayHealthUpload: ObservableObject {
         var rows: [UploadSample] = []
         var maxStart: Date? = nil
         for (kind, map) in Self.metricMap {
-            let stored = try store.samples(kind: kind, from: from, to: now)
+            // 取 StoredSample 行（带 kindRaw / deviceID），与 store.samples(kind:from:to:) 同一查询
+            let stored = try store.context.fetch(LocalStore.samplesDescriptor(kind: kind, from: from, to: now))
             for s in stored {
                 guard s.value > 0, s.value.isFinite else { continue }   // no placeholder zeros
                 let epochMs = Int64(s.start.timeIntervalSince1970 * 1000)
