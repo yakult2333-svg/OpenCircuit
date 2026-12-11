@@ -67,6 +67,11 @@ struct ContentView: View {
     /// Apple Health, or discard). Non-nil presents the recovery alert. See
     /// `WorkoutSessionRecovery` for what the app is allowed to claim about it.
     @State private var recoverableWorkout: RecoveredWorkout?
+    /// Pulled out of `body`'s modifier chain so Xcode 26 can type-check it in time (behavior unchanged).
+    private var recoverableWorkoutAlertBinding: Binding<Bool> {
+        Binding(get: { recoverableWorkout != nil },
+                set: { if !$0 { recoverableWorkout = nil } })
+    }
     /// The one-time "local history was reset" notice (#243), non-nil while it is waiting to be seen.
     /// Its flag is cleared only when the user dismisses it; see `HistoryResetNotice`.
     @State private var historyResetNotice: HistoryResetNotice?
@@ -514,10 +519,7 @@ struct ContentView: View {
                 }
             }
             // Crash-orphan recovery: a workout the previous process was running when it died.
-            .alert("Interrupted Workout", isPresented: Binding(
-                get: { recoverableWorkout != nil },
-                set: { if !$0 { recoverableWorkout = nil } })
-            ) {
+            .alert("Interrupted Workout", isPresented: recoverableWorkoutAlertBinding) {
                 Button("Save to Health") { saveRecoverableWorkout() }
                 Button("Discard", role: .destructive) { discardRecoverableWorkout() }
                 Button("Not Now", role: .cancel) { recoverableWorkout = nil }
