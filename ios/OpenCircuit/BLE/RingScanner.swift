@@ -627,6 +627,7 @@ final class RingScanner: NSObject {
     /// a transient "Connecting…" is normal; only an explicit tap (Device Info ▸ Disconnect, the
     /// connect-card Cancel, or "Stop reconnecting") lands here.
     func forgetActiveRing() {
+        GatewaySleepLedger.reset()
         Self.activePeripheralID = nil   // stop the foreground re-arm (hasSavedRing → false)
         disconnect()                    // wantConnection=false, full teardown; disconnect() sets state=.idle
         // `disconnect()` lands `.idle` from BOTH a live and a connecting link (verified above — it

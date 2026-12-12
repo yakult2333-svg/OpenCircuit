@@ -19,9 +19,8 @@ import OpenCircuitKit
 //     server's idempotency absorbs the overlap, so a crash between batches never loses
 //     samples and never duplicates rows.
 //   • daytimeCursor — newest confirmed daytime temperature (60 s overlap).
-//   • sleepCursor — the latest `StoredSleepSummary.updatedAt` confirmed the same way.
-//     Nights are re-offered whenever they are REVISED (the ring hands the rest off hours
-//     later, and manual edits rewrite the row), each revision under a new sample id.
+//   • sleepCursor records checked progress only. Per-night receipts decide what
+//     needs sending. Only a change to the wire content creates a new revision.
 // Cursors advance ONLY after every batch of the round succeeded (200). Any failure —
 // offline, timeout, 5xx, 409 — leaves them untouched for the next trigger.
 //
@@ -45,6 +44,51 @@ import OpenCircuitKit
 //
 // The token lives in the iOS Keychain, never in source, UserDefaults, logs or exports.
 // UI state shows sync time / counts / error category only — never health values.
+
+// Only metadata travels across launches. Never keep a second copy of the health rows.
+// One active destination/paired ring at a time. Retain the sequence number when switching
+// so a quick switch back cannot re-use an ID for different content.
+struct GatewaySleepLedger: Codable, Equatable {
+    struct Receipt: Codable, Equatable {
+        let digest: String
+        let revision: Int
+        var confirmed: Bool
+    }
+    static let key = "ghu.sleepReceipts.v1"
+    let scope: String
+    let started: Date
+    var sequence = 0
+    var nights: [String: Receipt] = [:]
+
+    static func load(from defaults: UserDefaults) -> Self? {
+        guard let data = defaults.data(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: data)
+    }
+
+    static func reset(in defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: key)
+        defaults.removeObject(forKey: "ghu.sleepCursor")
+    }
+
+    func save(to defaults: UserDefaults) throws {
+        defaults.set(try JSONEncoder().encode(self), forKey: Self.key)
+    }
+
+    // Reserve an ID before I/O. A timeout may mean the server accepted the entire
+    // night. Retry that ID, even after a restart or a new local updatedAt.
+    mutating func reserve(_ day: String, digest: String, epoch: Int, replay: Bool) -> Int? {
+        if let old = nights[day], old.digest == digest {
+            return old.confirmed && !replay ? nil : old.revision
+        }
+        sequence = max(sequence + 1, epoch + 1)
+        nights[day] = Receipt(digest: digest, revision: sequence, confirmed: false)
+        return sequence
+    }
+
+    mutating func confirm(_ days: [String]) {
+        for day in days { nights[day]?.confirmed = true }
+    }
+}
 
 @MainActor
 final class GatewayHealthUpload: ObservableObject {
@@ -117,12 +161,15 @@ final class GatewayHealthUpload: ObservableObject {
         case badEndpoint
         case http(Int)
         case conflict
+        case scopeChanged, sleepTooLarge
         case notJSON
         var errorDescription: String? {
             switch self {
             case .badEndpoint: return "invalid_endpoint"
             case .http(let code): return "http_\(code)"
             case .conflict: return "id_conflict"
+            case .scopeChanged: return "sleep_scope_changed"
+            case .sleepTooLarge: return "sleep_revision_too_large"
             case .notJSON: return "bad_response"
             }
         }
@@ -245,30 +292,45 @@ final class GatewayHealthUpload: ObservableObject {
         // .inBed is time-in-bed, not a sleep stage — deliberately not uploaded.
     ]
 
-    private func collectSleep(store: LocalStore, now: Date) throws -> (rows: [UploadSample], maxUpdated: Date?) {
-        let cursorEpoch = defaults.double(forKey: Keys.sleepCursor)
-        let from = now.addingTimeInterval(cursorEpoch > 0 ? -30 * 24 * 3600 : -7 * 24 * 3600)
-        let to = now.addingTimeInterval(24 * 3600)
-        let nights = try store.sleepSummaries(from: from, to: to)
-        var rows: [UploadSample] = []
-        var maxUpdated: Date? = nil
+    private struct SleepGroup {
+        let day: String
+        let rows: [UploadSample]
+    }
+
+    private func sleepScope(_ endpoint: String) -> String {
+        Self.shortHash(endpoint + "|" + (RingScanner.persistedActiveRingID ?? "iphone"))
+    }
+
+    private func collectSleep(store: LocalStore, now: Date, manual: Bool, ledger: inout GatewaySleepLedger)
+        throws -> (groups: [SleepGroup], maxUpdated: Date?, oversized: Bool) {
+        // Scan by night, not a single cross-night high-water mark. Late corrections
+        // (even with an unchanged timestamp) and previously incomplete nights can recover.
+        let from = now.addingTimeInterval(-30 * 86400)
+        let firstWeek = ledger.started.addingTimeInterval(-7 * 86400)
+        let manualFrom = now.addingTimeInterval(-7 * 86400)
+        let nights = try store.sleepSummaries(from: from, to: now.addingTimeInterval(86400))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        var groups: [SleepGroup] = []
+        var maxUpdated: Date?
+        var oversized = false
+        var retained: Set<String> = []
         for night in nights {
-            let updated = Self.isReal(night.updatedAt) ? night.updatedAt : Date(timeIntervalSince1970: 0)
-            if cursorEpoch > 0, updated.timeIntervalSince1970 <= cursorEpoch { continue }
             let stamp = Self.nightStamp(night.night)
-            let rev = Int(updated.timeIntervalSince1970)
+            retained.insert(stamp)
+            let updated = Self.isReal(night.updatedAt) ? night.updatedAt : Date(timeIntervalSince1970: 0)
+            let replay = manual && night.night >= manualFrom
+            guard replay || night.night >= firstWeek || updated >= ledger.started || ledger.nights[stamp] != nil else { continue }
             let onset = Self.isReal(night.sleepOnset) ? night.sleepOnset : night.inBedStart
             let wake = Self.isReal(night.sleepWake) ? night.sleepWake : night.inBedEnd
             guard Self.isReal(onset), Self.isReal(wake), wake > onset else { continue }
+
+            // The provisional id carries only the stable ordinal. No version, local
+            // timestamp or random UUID enters the content digest.
+            var rows: [UploadSample] = []
             func row(_ metric: String, _ at: Date, _ value: Value, _ unit: String, suffix: String = "") -> UploadSample {
-                UploadSample(
-                    id: "oc1:sleep:\(metric):\(stamp):r\(rev)\(suffix).ep-\(stamp)",
-                    timestamp: Self.stamp(at),
-                    metric: metric,
-                    value: value,
-                    unit: unit,
-                    source: "opencircuit",
-                    kind: "derived")
+                UploadSample(id: suffix, timestamp: Self.stamp(at), metric: metric,
+                             value: value, unit: unit, source: "opencircuit", kind: "derived")
             }
             rows.append(row("sleep_start", onset, .text(Self.stamp(onset)), "ISO-8601"))
             rows.append(row("sleep_end", wake, .text(Self.stamp(wake)), "ISO-8601"))
@@ -282,13 +344,33 @@ final class GatewayHealthUpload: ObservableObject {
             if night.sleepScore > 0 {
                 rows.append(row("sleep_score", wake, .number(Double(night.sleepScore)), "score"))
             }
-            for (idx, segment) in SleepHypnogramCodec.decode(night.hypnogramData).enumerated() {
-                guard let stage = Self.stageMap[segment.stage] else { continue }
-                rows.append(row("sleep_stage", segment.start, .text(stage), "stage", suffix: ":s\(idx)"))
+            let stages = SleepHypnogramCodec.decode(night.hypnogramData).compactMap { segment -> (Date, String)? in
+                guard let stage = Self.stageMap[segment.stage] else { return nil }
+                return (segment.start, stage)
+            }.sorted { a, b in a.0 == b.0 ? a.1 < b.1 : a.0 < b.0 }
+            for (idx, segment) in stages.enumerated() {
+                rows.append(row("sleep_stage", segment.0, .text(segment.1), "stage", suffix: ":s\(idx)"))
             }
-            if maxUpdated == nil || updated > maxUpdated! { maxUpdated = updated }
+            let bytes = try encoder.encode(rows)
+            let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+            maxUpdated = max(maxUpdated ?? updated, updated)
+            let epoch = Int(max(now, updated).timeIntervalSince1970)
+            guard let rev = ledger.reserve(stamp, digest: digest, epoch: epoch, replay: replay) else { continue }
+            let version = rows.map { item in
+                UploadSample(id: "oc1:sleep:\(item.metric):\(stamp):r\(rev)\(item.id).ep-\(stamp)",
+                             timestamp: item.timestamp, metric: item.metric, value: item.value,
+                             unit: item.unit, source: item.source, kind: item.kind)
+            }
+            // The server commits one HTTP batch atomically. Never split a revision
+            // across requests or send half a night when a single revision is too large.
+            guard version.count <= 1000, try encoder.encode(Batch(samples: version)).count <= 900 * 1024 else {
+                oversized = true
+                continue
+            }
+            groups.append(SleepGroup(day: stamp, rows: version))
         }
-        return (rows, maxUpdated)
+        ledger.nights = ledger.nights.filter { retained.contains($0.key) }
+        return (groups, maxUpdated, oversized)
     }
 
     // MARK: - Batching (≤1000 samples AND ≤900 KiB per request, time-ascending)
@@ -298,13 +380,14 @@ final class GatewayHealthUpload: ObservableObject {
         let sorted = rows.sorted { $0.timestamp < $1.timestamp }
         var batches: [[UploadSample]] = []
         var current: [UploadSample] = []
-        var bytes = 0
+        let envelope = try encoder.encode(Batch(samples: [])).count
+        var bytes = envelope
         for row in sorted {
             let size = try encoder.encode(row).count + 1
             if current.count >= 1000 || bytes + size > 900 * 1024 {
                 batches.append(current)
                 current = []
-                bytes = 0
+                bytes = envelope
             }
             current.append(row)
             bytes += size
@@ -315,8 +398,8 @@ final class GatewayHealthUpload: ObservableObject {
 
     // MARK: - Post one batch; throws on ANY non-200 so cursors stay put
 
-    private func post(_ rows: [UploadSample], token: String) async throws {
-        guard let url = URL(string: endpointString) else { throw UploadError.badEndpoint }
+    private func post(_ rows: [UploadSample], token: String, endpoint: String) async throws {
+        guard endpointString == endpoint, let url = URL(string: endpoint) else { throw UploadError.badEndpoint }
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.timeoutInterval = 30
@@ -360,25 +443,55 @@ final class GatewayHealthUpload: ObservableObject {
         do {
             let now = Date()
             let daytime = try collectDaytime(store: store, now: now, manual: manual)
+            let endpoint = endpointString
             var rows = daytime.rows
             var maxStart: Date?
             var maxUpdated: Date?
+            var sleepGroups: [SleepGroup] = []
+            var reserved: GatewaySleepLedger?
+            var oversized = false
             if !daytimeOnly || manual {
                 let samples = try collectSamples(store: store, now: now, fullScan: manual)
-                let sleep = try collectSleep(store: store, now: now)
-                rows += samples.rows + sleep.rows
+                rows += samples.rows
                 maxStart = samples.maxStart
+                let scope = sleepScope(endpoint)
+                let old = GatewaySleepLedger.load(from: defaults)
+                var ledger = old.flatMap { $0.scope == scope ? $0 : nil }
+                    ?? GatewaySleepLedger(scope: scope, started: now, sequence: old?.sequence ?? 0)
+                let sleep = try collectSleep(store: store, now: now, manual: manual, ledger: &ledger)
+                sleepGroups = sleep.groups
                 maxUpdated = sleep.maxUpdated
+                oversized = sleep.oversized
+                if ledger != old { try ledger.save(to: defaults) }
+                reserved = ledger
             }
-            lastRoundCount = rows.count
-            if rows.isEmpty {
-                defaults.set(Date().timeIntervalSince1970, forKey: Keys.lastSuccess)
-                defaults.removeObject(forKey: Keys.lastError)
-                refreshPublishedState()
-                return
-            }
+            lastRoundCount = rows.count + sleepGroups.reduce(0) { $0 + $1.rows.count }
+            // Regular batches retain their original order. Each sleep group has its
+            // own transaction, so an unrelated retry cannot strand a partial night.
             for batch in try makeBatches(rows) {
-                try await post(batch, token: token)
+                try await post(batch, token: token, endpoint: endpoint)
+            }
+            for group in sleepGroups {
+                do {
+                    try await post(group.rows, token: token, endpoint: endpoint)
+                } catch UploadError.conflict {
+                    // A prior installation may own this revision. The server rolled
+                    // the request back. Allocate a higher revision on the next sync.
+                    if var ledger = reserved, GatewaySleepLedger.load(from: defaults) == ledger {
+                        ledger.nights.removeValue(forKey: group.day)
+                        try ledger.save(to: defaults)
+                    }
+                    throw UploadError.conflict
+                }
+            }
+            guard endpointString == endpoint else { throw UploadError.badEndpoint }
+            if var ledger = reserved {
+                guard ledger.scope == sleepScope(endpoint), GatewaySleepLedger.load(from: defaults) == ledger
+                    else { throw UploadError.scopeChanged }
+                if !sleepGroups.isEmpty {
+                    ledger.confirm(sleepGroups.map(\.day))
+                    try ledger.save(to: defaults)
+                }
             }
             // Every batch confirmed — NOW, and only now, the cursors move.
             if let newest = daytime.newest {
@@ -386,7 +499,12 @@ final class GatewayHealthUpload: ObservableObject {
                 defaults.set(max(previous, newest.timeIntervalSince1970), forKey: Keys.daytimeCursor)
             }
             if let maxStart { defaults.set(maxStart.timeIntervalSince1970, forKey: Keys.sampleCursor) }
-            if let maxUpdated { defaults.set(maxUpdated.timeIntervalSince1970, forKey: Keys.sleepCursor) }
+            // Oversized sleep stays unconfirmed without blocking unrelated readings.
+            if oversized { throw UploadError.sleepTooLarge }
+            if let maxUpdated {
+                defaults.set(max(defaults.double(forKey: Keys.sleepCursor), maxUpdated.timeIntervalSince1970),
+                             forKey: Keys.sleepCursor)
+            }
             defaults.set(Date().timeIntervalSince1970, forKey: Keys.lastSuccess)
             defaults.removeObject(forKey: Keys.lastError)
         } catch {

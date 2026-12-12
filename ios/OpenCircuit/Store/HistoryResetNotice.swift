@@ -28,6 +28,7 @@ struct HistoryResetNotice: Equatable {
     /// Raise the flag and stamp its date. Called only by `wipeAndRecoverForeground`. The date is
     /// written first, so a reader never sees a fresh flag paired with no date.
     static func record(at date: Date, in defaults: UserDefaults = .standard) {
+        GatewaySleepLedger.reset(in: defaults)
         defaults.set(date, forKey: dateKey)
         defaults.set(true, forKey: flagKey)
     }
