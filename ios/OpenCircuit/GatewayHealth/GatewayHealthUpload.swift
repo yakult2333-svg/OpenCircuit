@@ -324,7 +324,13 @@ final class GatewayHealthUpload: ObservableObject {
             return
         }
         isSyncing = true
-        defer { isSyncing = false }
+        defer {
+            isSyncing = false
+            if syncAfterCurrent {
+                syncAfterCurrent = false
+                syncSoon(delay: 0)
+            }
+        }
         do {
             let now = Date()
             let (sampleRows, maxStart) = try collectSamples(store: store, now: now, fullScan: manual)
@@ -354,12 +360,18 @@ final class GatewayHealthUpload: ObservableObject {
     /// Coalescing trigger for sync seams (post-persist, foreground). Waits a few seconds so
     /// a drain that persists samples then sleep produces ONE round, not two.
     private var triggerScheduled = false
+    private var syncAfterCurrent = false
     func syncSoon(delay: TimeInterval = 10) {
-        guard isEnabled, !triggerScheduled else { return }
+        guard isEnabled, !triggerScheduled, !syncAfterCurrent else { return }
         triggerScheduled = true
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             triggerScheduled = false
+            // The in-flight round already took its snapshot. Coalesce late writes into one fresh read.
+            if isSyncing {
+                syncAfterCurrent = true
+                return
+            }
             await synchronize()
         }
     }

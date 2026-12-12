@@ -1880,7 +1880,12 @@ final class RingSession: NSObject {
     private func persistLiveReadings(_ samples: [QuantitySample]) {
         guard let localStore, !samples.isEmpty else { return }
         do {
-            storedMetricSamples += try localStore.insertLiveReadings(samples).count
+            let stored = try localStore.insertLiveReadings(samples)
+            storedMetricSamples += stored.count
+            // Only a newly committed live HR should trigger an upload. Never advance the history cursor here.
+            if stored.contains(where: { $0.kind == .heartRate }) {
+                GatewayHealthUpload.shared.syncSoon(delay: 1)
+            }
         } catch {
             let detail = "live store save failed input=\(samples.count) error=\(error.localizedDescription)"
             observability.recordMetricEvent(source: "persist", detail: detail)
