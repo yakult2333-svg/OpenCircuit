@@ -996,7 +996,9 @@ struct ContentView: View {
     /// TRENDS — all-day body-vital history + recent readings + per-day drill-down (TrendsView).
     private var trendsTab: some View {
         SplitTab {
-            TrendsView()
+            TrendsView(data: trends, loading: !trendsHaveLoaded) {
+                await loadTrends(.appeared, force: true)
+            }
         } emptyDetail: {
             DayDetailView(day: Date())
         }
@@ -1126,10 +1128,10 @@ struct ContentView: View {
     /// main actor (see `TrendsData.loadAsync`); `TrendsRefreshPolicy` decides whether this
     /// particular trigger has earned the work at all.
     @MainActor
-    private func loadTrends(_ reason: TrendsRefreshPolicy.Reason) async {
+    private func loadTrends(_ reason: TrendsRefreshPolicy.Reason, force: Bool = false) async {
         // An open day chart reloads itself from the store after every finished sync (#239).
         if reason == .syncFinished { SyncRevision.shared.syncFinished() }
-        guard TrendsRefreshPolicy.shouldReload(reason: reason, lastLoadedAt: trendsLoadedAt) else { return }
+        guard force || TrendsRefreshPolicy.shouldReload(reason: reason, lastLoadedAt: trendsLoadedAt) else { return }
         // Stamped BEFORE the await, not after: two triggers can arrive in the same run-loop turn
         // (cold launch fires `.appeared` and `.foregrounded` a frame apart), and stamping on
         // completion would let the second one pass this guard while the first is still in flight —

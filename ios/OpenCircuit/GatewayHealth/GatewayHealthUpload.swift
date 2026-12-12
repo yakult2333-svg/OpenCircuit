@@ -13,11 +13,12 @@ import OpenCircuitKit
 // trigger simply retries.
 //
 // WATERMARKS ARE OUR OWN, NOT THE EXPORT'S. The file-export watermark means "a file was
-// assembled", not "the server confirmed". Two independent cursors live in UserDefaults:
+// assembled", not "the server confirmed". Three independent cursors live in UserDefaults:
 //   • sampleCursor — the latest `StoredSample.start` the server has CONFIRMED (a full
-//     round of batches returned 200). The next round re-reads from cursor − 6 h; the
+//     round of batches returned 200). The next round re-reads from cursor − 72 h; the
 //     server's idempotency absorbs the overlap, so a crash between batches never loses
 //     samples and never duplicates rows.
+//   • daytimeCursor — newest confirmed daytime temperature (60 s overlap).
 //   • sleepCursor — the latest `StoredSleepSummary.updatedAt` confirmed the same way.
 //     Nights are re-offered whenever they are REVISED (the ring hands the rest off hours
 //     later, and manual edits rewrite the row), each revision under a new sample id.
@@ -35,7 +36,7 @@ import OpenCircuitKit
 //
 // FIRST-RUN SCOPE. The first round (no cursor yet) reads only the last 3 days of raw
 // samples and the last 7 nights, so enabling the feature never produces a month-long
-// upload burst; steady-state rounds read cursor − 6 h / the last 30 days respectively.
+// upload burst; steady-state rounds read cursor − 72 h / the last 30 days respectively.
 //
 // STEPS come from StoredDaily (the per-day running total), NOT StoredStepSample (interval
 // deltas): each upload emits one cumulative day-snapshot per stored day, timestamped at
@@ -55,6 +56,7 @@ final class GatewayHealthUpload: ObservableObject {
         static let enabled = "ghu.enabled"
         static let endpoint = "ghu.endpoint"
         static let sampleCursor = "ghu.sampleCursor"   // epoch seconds, 0 = never confirmed
+        static let daytimeCursor = "ghu.daytimeTemperatureCursor"
         static let sleepCursor = "ghu.sleepCursor"     // epoch seconds, 0 = never confirmed
         static let lastSuccess = "ghu.lastSuccessAt"   // epoch seconds, 0 = never
         static let lastError = "ghu.lastError"
@@ -211,6 +213,30 @@ final class GatewayHealthUpload: ObservableObject {
         return (rows, maxStart)
     }
 
+    // Daytime readings live in a separate table and never advance the ring history cursor.
+    // A short overlap covers writes at the boundary. Stable IDs make retries idempotent.
+    private func collectDaytime(store: LocalStore, now: Date, manual: Bool) throws
+        -> (rows: [UploadSample], newest: Date?) {
+        let cursor = defaults.double(forKey: Keys.daytimeCursor)
+        let from = manual || cursor <= 0
+            ? now.addingTimeInterval(manual ? -7 * 86400 : -3 * 86400)
+            : Date(timeIntervalSince1970: cursor - 60)
+        var rows: [UploadSample] = []
+        var newest: Date?
+        for reading in try store.daytimeTemperatures(from: from, to: now) {
+            guard reading.celsius.isFinite, reading.celsius > 0 else { continue }
+            let stamp = Self.stamp(reading.time)
+            let epochMs = Int64(reading.time.timeIntervalSince1970 * 1000)
+            let hash = Self.shortHash("day|\(stamp)|\(reading.celsius)")
+            rows.append(UploadSample(
+                id: "oc1:skin_temperature_day:\(epochMs):\(hash)",
+                timestamp: stamp, metric: "skin_temperature_day", value: .number(reading.celsius),
+                unit: "°C", source: "opencircuit", kind: "measured"))
+            newest = max(newest ?? reading.time, reading.time)
+        }
+        return (rows, newest)
+    }
+
     private static let stageMap: [SleepStage: String] = [
         .awake: "awake",
         .asleepCore: "light",
@@ -311,7 +337,7 @@ final class GatewayHealthUpload: ObservableObject {
     /// One full round: collect → batch → post → advance cursors ONLY on full success.
     /// Safe to call from any trigger; concurrent rounds collapse onto `isSyncing`.
     /// `manual: true` does a 7-day full scan (catch-up after long gaps or a fresh pairing).
-    func synchronize(manual: Bool = false) async {
+    func synchronize(manual: Bool = false, daytimeOnly: Bool = false) async {
         guard isEnabled, !isSyncing else { return }
         guard let token = KeychainToken.read(), !token.isEmpty else {
             defaults.set("token_missing", forKey: Keys.lastError)
@@ -328,14 +354,22 @@ final class GatewayHealthUpload: ObservableObject {
             isSyncing = false
             if syncAfterCurrent {
                 syncAfterCurrent = false
-                syncSoon(delay: 0)
+                syncSoon(delay: 0, daytimeOnly: !needsFullSync)
             }
         }
         do {
             let now = Date()
-            let (sampleRows, maxStart) = try collectSamples(store: store, now: now, fullScan: manual)
-            let (sleepRows, maxUpdated) = try collectSleep(store: store, now: now)
-            let rows = sampleRows + sleepRows
+            let daytime = try collectDaytime(store: store, now: now, manual: manual)
+            var rows = daytime.rows
+            var maxStart: Date?
+            var maxUpdated: Date?
+            if !daytimeOnly || manual {
+                let samples = try collectSamples(store: store, now: now, fullScan: manual)
+                let sleep = try collectSleep(store: store, now: now)
+                rows += samples.rows + sleep.rows
+                maxStart = samples.maxStart
+                maxUpdated = sleep.maxUpdated
+            }
             lastRoundCount = rows.count
             if rows.isEmpty {
                 defaults.set(Date().timeIntervalSince1970, forKey: Keys.lastSuccess)
@@ -347,6 +381,10 @@ final class GatewayHealthUpload: ObservableObject {
                 try await post(batch, token: token)
             }
             // Every batch confirmed — NOW, and only now, the cursors move.
+            if let newest = daytime.newest {
+                let previous = defaults.double(forKey: Keys.daytimeCursor)
+                defaults.set(max(previous, newest.timeIntervalSince1970), forKey: Keys.daytimeCursor)
+            }
             if let maxStart { defaults.set(maxStart.timeIntervalSince1970, forKey: Keys.sampleCursor) }
             if let maxUpdated { defaults.set(maxUpdated.timeIntervalSince1970, forKey: Keys.sleepCursor) }
             defaults.set(Date().timeIntervalSince1970, forKey: Keys.lastSuccess)
@@ -359,20 +397,33 @@ final class GatewayHealthUpload: ObservableObject {
 
     /// Coalescing trigger for sync seams (post-persist, foreground). Waits a few seconds so
     /// a drain that persists samples then sleep produces ONE round, not two.
-    private var triggerScheduled = false
+    private var triggerTask: Task<Void, Never>?
+    private var scheduledAt: Date?
     private var syncAfterCurrent = false
-    func syncSoon(delay: TimeInterval = 10) {
-        guard isEnabled, !triggerScheduled, !syncAfterCurrent else { return }
-        triggerScheduled = true
-        Task { @MainActor in
+    // A live/regular trigger upgrades a queued daytime-only upload, never the reverse.
+    private var needsFullSync = false
+    func syncSoon(delay: TimeInterval = 10, daytimeOnly: Bool = false) {
+        guard isEnabled else { return }
+        if !daytimeOnly { needsFullSync = true }
+        guard !syncAfterCurrent else { return }
+        // Keep the earliest deadline so a live heart-rate save never waits behind daytime batching.
+        let target = Date().addingTimeInterval(delay)
+        if let scheduledAt, scheduledAt <= target { return }
+        triggerTask?.cancel()
+        scheduledAt = target
+        triggerTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-            triggerScheduled = false
+            guard !Task.isCancelled else { return }
+            triggerTask = nil
+            scheduledAt = nil
             // The in-flight round already took its snapshot. Coalesce late writes into one fresh read.
             if isSyncing {
                 syncAfterCurrent = true
                 return
             }
-            await synchronize()
+            let onlyDay = !needsFullSync
+            needsFullSync = false
+            await synchronize(daytimeOnly: onlyDay)
         }
     }
 }

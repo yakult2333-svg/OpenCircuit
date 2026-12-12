@@ -3,8 +3,7 @@
 // focuses on the all-day vitals (HR / HRV / SpO₂ / RR / daytime skin temp) + recent readings.
 //
 // The heavy loading + the chart sections are shared with the Sleep/Activity tabs via `TrendsData`
-// and the reusable section views, so a metric can never disagree between tabs. Loading is a
-// synchronous main-actor SwiftData read, computed in `.task` and cached in @State.
+// and the reusable section views, so a metric can never disagree between tabs. Live updates only refresh the bounded reading lists.
 
 import SwiftUI
 import SwiftData
@@ -14,8 +13,22 @@ struct TrendsView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.modelContext) private var modelContext
 
-    @State private var data = TrendsData()
-    @State private var loading = true
+    let data: TrendsData
+    let loading: Bool
+    let reload: @MainActor () async -> Void
+    @State private var recentRows: [TrendsData.RecentMetricRow] = []
+    @State private var manualRevision = 0
+
+    private struct RecentKey: Equatable {
+        let sync, readings, manual: Int
+        let unit: String
+        let active: Bool
+    }
+
+    private var recentKey: RecentKey {
+        RecentKey(sync: SyncRevision.shared.count, readings: SyncRevision.shared.readings,
+                  manual: manualRevision, unit: tempUnitRaw, active: scenePhase == .active)
+    }
     @State private var selectedDay: Date?
     /// Non-nil in a wide window: a tapped day opens in the right-hand column instead of pushing.
     @Environment(\.splitDetail) private var splitDetail
@@ -33,7 +46,7 @@ struct TrendsView: View {
                 if loading {
                     ProgressView("Computing trends…").padding(.top, 40)
                 } else if data.points.isEmpty {
-                    emptyState
+                    if recentRows.isEmpty { emptyState }
                 } else {
                     // Historical day picker pinned at the top — tap a day to drill into its
                     // time-of-day breakdown (DayDetailView).
@@ -46,8 +59,10 @@ struct TrendsView: View {
                     availableMetricsNote
                     OCSectionHeader(String(localized: "All-Day Vitals"), systemImage: "waveform.path.ecg", tint: Theme.hr)
                     AllDayVitalsSection(points: data.points, tempUnitRaw: tempUnitRaw)
+                }
+                if !recentRows.isEmpty {
                     OCSectionHeader(String(localized: "Recent Readings"), systemImage: "list.bullet.rectangle", tint: .secondary)
-                    RecentReadingsSection(rows: data.recentRows)
+                    RecentReadingsSection(rows: recentRows)
                 }
             }
             .padding()
@@ -55,10 +70,20 @@ struct TrendsView: View {
         .background(Theme.pageBackground)
         .navigationTitle("Trends")
         .navigationDestination(item: $selectedDay) { day in DayDetailView(day: day) }
-        .task { await loadData() }
-        .refreshable { await loadData() }
-        .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await loadData() } }
+        .task(id: recentKey) {
+            guard scenePhase == .active else { return }
+            // Coalesce a burst of BLE saves. A cancelled fetch must never overwrite a newer result.
+            do {
+                try await Task.sleep(for: .milliseconds(250))
+                let rows = try await TrendsData.loadRecentRows(container: modelContext.container,
+                                                               tempUnitRaw: tempUnitRaw)
+                try Task.checkCancellation()
+                recentRows = rows
+            } catch { /* Preserve the last good list until the next refresh. */ }
+        }
+        .refreshable {
+            manualRevision += 1
+            await reload()
         }
     }
 
@@ -128,13 +153,5 @@ struct TrendsView: View {
             }
             .padding(.horizontal, 2)
         }
-    }
-
-    // MARK: - Data loading
-
-    @MainActor
-    private func loadData() async {
-        data = await TrendsData.loadAsync(container: modelContext.container, tempUnitRaw: tempUnitRaw)
-        loading = false
     }
 }

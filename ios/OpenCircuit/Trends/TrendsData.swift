@@ -14,10 +14,9 @@ import OpenCircuitKit
 
 // MARK: - Loaded data
 
-/// The result of one trends load: per-day rollup points + the "recent readings" lists.
+/// Shared day rollups. Recent readings have a separate, bounded read while Trends is visible.
 struct TrendsData {
     var points: [TrendsEngine.DailyPoint] = []
-    var recentRows: [RecentMetricRow] = []
     /// Per-day goal-ring completion, oldest→newest — the history behind the Goals card's four rings.
     /// DERIVED from `points` + the current goals; nothing new is stored (see `GoalHistory`).
     var goalDays: [GoalHistory.Day] = []
@@ -105,7 +104,7 @@ struct TrendsData {
     }
 
     /// Load the last two weeks of trends. BOTH the fetch and the per-day rollup run off the main
-    /// actor; only the cheap recent-readings rows (which build SwiftUI `Color`s) stay on main.
+    /// actor. Recent Readings refresh independently of these day rollups.
     ///
     /// 🟢 MEASURED 2026-08-14 on a real device (39,434 `StoredSample` rows): one call fetches
     /// **24,959 rows** over the 14-day window — daytime temps 8,988, HR 6,472, RR 3,648, HRV 2,530,
@@ -141,13 +140,12 @@ struct TrendsData {
         }.value
         let points = await Task.detached { computePoints(inputs) }.value
         let goalDays = await Task.detached { computeGoalDays(inputs, points: points) }.value
-        let recentRows = await buildRecentMetricRows(inputs)
         let restingHR = await Task.detached { restingHRDaily(inputs.hr, reported: inputs.restingReported) }.value
         let nightOwners = inputs.summaryByNight.mapValues {
             ownership.owner(ofNightFrom: $0.inBedStart, to: $0.inBedEnd)
         }
         let todayStrain = await Task.detached { computeTodayStrain(inputs, restingHR: restingHR) }.value
-        return TrendsData(points: points, recentRows: recentRows,
+        return TrendsData(points: points,
                           goalDays: goalDays, goalSummary: GoalHistory.summarize(goalDays, now: Date()),
                           restingHR: restingHR, newestSampleAt: newestSample(inputs),
                           ownership: ownership, nightOwners: nightOwners, todayStrain: todayStrain)
@@ -389,9 +387,66 @@ struct TrendsData {
 
     private static let recentRowsLimit = 12
 
+    private struct RecentInputs: Sendable {
+        let hr, hrv, spo2, rr: [QuantitySample]
+        let temps: [TempRow]
+        let stepDeltas: [StepRow]
+    }
+
+    // Only the list merges these streams; day and sleep rollups stay separate.
+    nonisolated static func recentTemperatures(day: [TempRow], night: [QuantitySample]) -> [TempRow] {
+        let overnight = night.map { TempRow(time: $0.start, celsius: $0.value) }
+        let merged = (day + overnight).filter { $0.celsius > 0 && $0.celsius.isFinite }
+        return Array(merged.sorted { $0.time < $1.time }.suffix(recentRowsLimit))
+    }
+
+    nonisolated private static func fetchRecent(container: ModelContainer,
+                                                ownership: DeviceOwnershipLog) throws -> RecentInputs {
+        let context = ModelContext(container)
+        let now = Date()
+        let since = Calendar.current.date(byAdding: .day, value: -lookbackDays, to: now) ?? now
+        func samples(_ kind: MetricKind) throws -> [QuantitySample] {
+            let raw = kind.rawValue
+            let minimum: Double = kind == .heartRate ? TrendsEngine.minValidHR : 0
+            var query = FetchDescriptor<StoredSample>(
+                predicate: #Predicate { $0.kindRaw == raw && $0.start >= since && $0.start < now && $0.value > minimum },
+                sortBy: [SortDescriptor(\.start, order: .reverse)])
+            query.fetchLimit = recentRowsLimit
+            var found: [QuantitySample] = []
+            repeat {
+                let page = try context.fetch(query)
+                for row in page {
+                    if !ownership.isEmpty && !ownership.isOwn(recordedBy: SyncDeviceID(rawValue: row.deviceID),
+                                                               at: row.start, by: ownership.owner(at: row.start)) { continue }
+                    if let sample = row.sample { found.append(sample) }
+                    if found.count == recentRowsLimit { break }
+                }
+                if page.count < recentRowsLimit { break }
+                query.fetchOffset += page.count
+            } while found.count < recentRowsLimit
+            return Array(found.reversed())
+        }
+        var days = LocalStore.daytimeTemperaturesDescriptor(from: since, to: now)
+        days.sortBy = [SortDescriptor(\.time, order: .reverse)]
+        days.fetchLimit = recentRowsLimit
+        let day = try context.fetch(days).map { TempRow(time: $0.time, celsius: $0.celsius) }
+        var steps = FetchDescriptor<StoredStepSample>(
+            predicate: #Predicate { $0.start >= since && $0.start < now && $0.delta > 0 },
+            sortBy: [SortDescriptor(\.start, order: .reverse)])
+        steps.fetchLimit = recentRowsLimit
+        let deltas = try context.fetch(steps).reversed().map { StepRow(start: $0.start, end: $0.end, delta: $0.delta) }
+        return try RecentInputs(hr: samples(.heartRate), hrv: samples(.hrvSDNN), spo2: samples(.spo2),
+                                rr: samples(.respiratoryRate),
+                                temps: recentTemperatures(day: day, night: samples(.temperature)), stepDeltas: deltas)
+    }
+
     @MainActor
-    private static func buildRecentMetricRows(_ i: Inputs) -> [RecentMetricRow] {
-        let tempUnit = TemperatureUnit(rawValue: i.tempUnitRaw) ?? .celsius
+    static func loadRecentRows(container: ModelContainer, tempUnitRaw: String) async throws -> [RecentMetricRow] {
+        let ownership = LocalStore.ownershipLog()
+        let i = try await Task.detached {
+            try fetchRecent(container: container, ownership: ownership)
+        }.value
+        let tempUnit = TemperatureUnit(rawValue: tempUnitRaw) ?? .celsius
         func recentRows(from samples: [QuantitySample], format: (QuantitySample) -> String) -> [(time: Date, value: String)] {
             Array(samples.suffix(recentRowsLimit).reversed()).map { (time: $0.start, value: format($0)) }
         }

@@ -13,5 +13,8 @@ final class SyncRevision {
     /// Increases by one each time a sync finishes. Use it as a `.task(id:)`.
     private(set) var count = 0
 
+    // A spot reading invalidates just Recent Readings, not the day charts or sleep rollups.
+    private(set) var readings = 0
+    func readingsChanged() { readings += 1 }
     func syncFinished() { count += 1 }
 }

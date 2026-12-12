@@ -1849,7 +1849,10 @@ final class RingSession: NSObject {
         }
         storedMetricSamples += ingested.count
         // 小 G 健康同步：样本已落库，通知上传器（防抖合并；上传失败绝不影响同步本身）
-        if !ingested.isEmpty { GatewayHealthUpload.shared.syncSoon() }
+        if !ingested.isEmpty {
+            SyncRevision.shared.readingsChanged()
+            GatewayHealthUpload.shared.syncSoon()
+        }
         // TEMP DIAGNOSTIC (HR-not-recording investigation): how many of the samples HANDED to
         // ingest actually came back as stored. Paired with `hr-diag` above — if `hrSamplesPreIngest`
         // was >0 but `hrIngested` here is 0, `ingest`'s cursor/plausibility gate is still rejecting
@@ -1882,6 +1885,7 @@ final class RingSession: NSObject {
         do {
             let stored = try localStore.insertLiveReadings(samples)
             storedMetricSamples += stored.count
+            if !stored.isEmpty { SyncRevision.shared.readingsChanged() }
             // Only a newly committed live HR should trigger an upload. Never advance the history cursor here.
             if stored.contains(where: { $0.kind == .heartRate }) {
                 GatewayHealthUpload.shared.syncSoon(delay: 1)
@@ -1893,12 +1897,18 @@ final class RingSession: NSObject {
         }
     }
 
-    /// Record a DAYTIME skin-temp reading for the Trends intraday chart only (`StoredDaytimeTemp`)
+    /// Record a DAYTIME skin-temp reading for Trends and optional gateway sync (`StoredDaytimeTemp`)
     /// — deliberately a SEPARATE table from the nightly `.temperature` path above, so this never
     /// touches the nightly cycle-tracking baseline or Apple Health (#41's guarantee is unchanged).
     private func persistDaytimeTemperature(_ celsius: Double, at time: Date) {
         guard let localStore else { return }
-        try? localStore.recordDaytimeTemperature(celsius, at: time)
+        do {
+            try localStore.recordDaytimeTemperature(celsius, at: time)
+            SyncRevision.shared.readingsChanged()
+            GatewayHealthUpload.shared.syncSoon(daytimeOnly: true)
+        } catch {
+            ringLog.error("Daytime temperature save failed")
+        }
     }
 
     /// Staged sleep segments for a sync, but ONLY when the detected block is OVERNIGHT sleep.
@@ -5490,7 +5500,14 @@ extension RingSession: CBPeripheralDelegate {
                     // used to stamp local midnight — must not smear it backwards. Measured: 22 of
                     // 989 credits (5.3% of all step mass) were smeared, six across 11–22 hours.
                     // StepAccumulator.windowStart also does the ordering/day clamping.
-                    try? localStore?.addDailySteps(update.deltaToAdd, day: sampleDate, windowStart: windowStart)
+                    if let localStore = self.localStore {
+                        do {
+                            try localStore.addDailySteps(update.deltaToAdd, day: sampleDate, windowStart: windowStart)
+                            SyncRevision.shared.readingsChanged()
+                        } catch {
+                            ringLog.error("Daily steps save failed")
+                        }
+                    }
                     // Record activity time for the sedentary reminder (#84).
                     UserDefaults.standard.set(sampleDate.timeIntervalSince1970,
                                               forKey: ReminderDefaults.lastActivityAt)
@@ -5575,7 +5592,7 @@ extension RingSession: CBPeripheralDelegate {
                 if inNightWindow, worn {
                     self.persist([QuantitySample(kind: .temperature, start: Date(), value: t.celsius)])
                 } else if worn {
-                    // Daytime reading: Trends-only, via the separate StoredDaytimeTemp table —
+                    // Daytime reading: via the separate StoredDaytimeTemp table —
                     // #41's guarantee above is untouched.
                     self.persistDaytimeTemperature(t.celsius, at: Date())
                 }

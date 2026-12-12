@@ -16,7 +16,7 @@ struct GatewayHealthSyncView: View {
         Form {
             Section("小 G 健康同步") {
                 Toggle("启用上传", isOn: $enabled)
-                Text("开启后，戒指同步进本机的数据会增量上传到你自己的 VPS，供小 G 在聊天里看见。不上传 Apple Health，不经过任何第三方。")
+                Text("开启后，戒指同步进本机的数据会增量上传到你自己的 VPS，供小 G 在聊天里看见。包含白天和夜间皮温，分开统计。不上传 Apple Health，不经过任何第三方。")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
