@@ -422,7 +422,7 @@ struct TrendsData {
                     if found.count == recentRowsLimit { break }
                 }
                 if page.count < recentRowsLimit { break }
-                query.fetchOffset += page.count
+                query.fetchOffset = (query.fetchOffset ?? 0) + page.count
             } while found.count < recentRowsLimit
             return Array(found.reversed())
         }
