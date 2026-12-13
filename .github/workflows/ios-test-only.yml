@@ -16,7 +16,20 @@ jobs:
         with:
           persist-credentials: false
       - run: brew install xcodegen
-      - run: xcodegen generate
+      - name: Generate full application with just the recovery test source
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          project = Path("project.yml")
+          spec = project.read_text()
+          source = "      - path: OpenCircuitTests\n"
+          case = Path("OpenCircuitTests/ArchiveRecoveryTests.swift")
+          assert spec.count(source) == 1 and case.is_file()
+          project.write_text(spec.replace(source, f"      - path: {case}\n"))
+          PY
+          xcodegen generate
+          grep -q 'ArchiveRecoveryTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
+          ! grep -q 'TodayVitalsLoaderTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
       - name: Build and run only ArchiveRecoveryTests on an available iPhone simulator
         run: |
           set -euo pipefail
@@ -24,4 +37,5 @@ jobs:
           xcodebuild test -project OpenCircuit.xcodeproj -scheme OpenCircuit \
             -configuration Debug -destination "platform=iOS Simulator,id=$id" \
             -only-testing:OpenCircuitTests/ArchiveRecoveryTests \
-            -parallel-testing-enabled NO
+            -parallel-testing-enabled NO | tee "$RUNNER_TEMP/recovery.log"
+          grep -E 'Executed 6 tests?, with 0 failures' "$RUNNER_TEMP/recovery.log"
