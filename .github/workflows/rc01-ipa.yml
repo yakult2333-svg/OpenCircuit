@@ -1,4 +1,4 @@
-name: Build RC-01 unsigned device IPA
+name: Build R1 unsigned device IPA
 on:
   push:
     branches: [review/ringconn-rc01-1213]
@@ -19,7 +19,7 @@ jobs:
       - name: Verify tested iOS source and generate project
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD:ios)" = "222d588afc7bc0c1c901e93105e4eb107ec82581"
+          test "$(git rev-parse HEAD:ios)" = "caf91bf94b4813e6e23bfe3525990a5bcd0962fb"
           brew install xcodegen
           xcodegen generate
       - name: Archive Release for iPhone without signing
@@ -29,7 +29,7 @@ jobs:
             -project OpenCircuit.xcodeproj -scheme OpenCircuit \
             -configuration Release -destination 'generic/platform=iOS' \
             -archivePath build-device/OpenCircuit.xcarchive \
-            CURRENT_PROJECT_VERSION=114 CODE_SIGNING_ALLOWED=NO
+            CURRENT_PROJECT_VERSION=115 CODE_SIGNING_ALLOWED=NO
       - name: Verify build and package
         run: |
           set -euo pipefail
@@ -38,17 +38,17 @@ jobs:
           cd build-device/ipa
           app=Payload/OpenCircuit.app
           for bundle in "$app" "$app/PlugIns/WorkoutWidget.appex" "$app/PlugIns/ScoresWidget.appex"; do
-            test "$(plutil -extract CFBundleVersion raw "$bundle/Info.plist")" = 114
+            test "$(plutil -extract CFBundleVersion raw "$bundle/Info.plist")" = 115
             test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Info.plist")" = 1.0.6
           done
           test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = com.standardsoftwaresolutions.opencircuit
           lipo "$app/OpenCircuit" -verify_arch arm64
-          zip -qry ../../OpenCircuit-RC01-114-unsigned.ipa Payload
+          zip -qry ../../OpenCircuit-R1-115-unsigned.ipa Payload
           cd ../..
-          shasum -a 256 OpenCircuit-RC01-114-unsigned.ipa
+          shasum -a 256 OpenCircuit-R1-115-unsigned.ipa
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenCircuit-RC01-114-unsigned
-          path: ios/OpenCircuit-RC01-114-unsigned.ipa
+          name: OpenCircuit-R1-115-unsigned
+          path: ios/OpenCircuit-R1-115-unsigned.ipa
           if-no-files-found: error
           retention-days: 3
