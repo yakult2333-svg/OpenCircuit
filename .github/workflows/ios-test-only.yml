@@ -2,6 +2,7 @@ name: RingConn recovery simulator tests only
 on:
   push:
     branches: [review/ringconn-rc01-1213]
+    paths: ['ios/**']
 permissions:
   contents: read
 jobs:

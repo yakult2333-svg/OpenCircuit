@@ -1,0 +1,54 @@
+name: Build RC-01 unsigned device IPA
+on:
+  push:
+    branches: [review/ringconn-rc01-1213]
+    paths: ['.github/workflows/rc01-ipa.yml']
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify tested iOS source and generate project
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD:ios)" = "222d588afc7bc0c1c901e93105e4eb107ec82581"
+          brew install xcodegen
+          xcodegen generate
+      - name: Archive Release for iPhone without signing
+        run: |
+          set -euo pipefail
+          xcodebuild archive \
+            -project OpenCircuit.xcodeproj -scheme OpenCircuit \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath build-device/OpenCircuit.xcarchive \
+            CURRENT_PROJECT_VERSION=114 CODE_SIGNING_ALLOWED=NO
+      - name: Verify build and package
+        run: |
+          set -euo pipefail
+          mkdir -p build-device/ipa/Payload
+          cp -R build-device/OpenCircuit.xcarchive/Products/Applications/OpenCircuit.app build-device/ipa/Payload/
+          cd build-device/ipa
+          app=Payload/OpenCircuit.app
+          for bundle in "$app" "$app/PlugIns/WorkoutWidget.appex" "$app/PlugIns/ScoresWidget.appex"; do
+            test "$(plutil -extract CFBundleVersion raw "$bundle/Info.plist")" = 114
+            test "$(plutil -extract CFBundleShortVersionString raw "$bundle/Info.plist")" = 1.0.6
+          done
+          test "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = com.standardsoftwaresolutions.opencircuit
+          lipo "$app/OpenCircuit" -verify_arch arm64
+          zip -qry ../../OpenCircuit-RC01-114-unsigned.ipa Payload
+          cd ../..
+          shasum -a 256 OpenCircuit-RC01-114-unsigned.ipa
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenCircuit-RC01-114-unsigned
+          path: ios/OpenCircuit-RC01-114-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 3
