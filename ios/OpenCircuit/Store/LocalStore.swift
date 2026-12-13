@@ -3897,7 +3897,9 @@ struct LocalStore {
         guard ownership.owns(.ringConn, at: day) else { return }
         let dayStart = Calendar.current.startOfDay(for: day)
         let descriptor = FetchDescriptor<StoredDaily>(predicate: #Predicate { $0.day == dayStart })
-        if let existing = try? context.fetch(descriptor).first {
+        // A failed read is not a missing day. Inserting a unique day here would
+        // risk upserting just this delta over an existing cumulative total.
+        if let existing = try context.fetch(descriptor).first {
             existing.steps += delta
             existing.updatedAt = Date()
         } else {
@@ -3916,7 +3918,7 @@ struct LocalStore {
     func todaySteps(day: Date = Date()) throws -> Int {
         let dayStart = Calendar.current.startOfDay(for: day)
         let descriptor = FetchDescriptor<StoredDaily>(predicate: #Predicate { $0.day == dayStart })
-        return (try? context.fetch(descriptor).first)?.steps ?? 0
+        return try context.fetch(descriptor).first?.steps ?? 0
     }
 
     /// Step snapshots not yet mirrored to Apple Health, oldest first — each carries its own

@@ -1,0 +1,27 @@
+name: RingConn recovery simulator tests only
+on:
+  push:
+    branches: [review/ringconn-rc01-1213]
+permissions:
+  contents: read
+jobs:
+  recovery:
+    runs-on: macos-26
+    timeout-minutes: 35
+    defaults:
+      run:
+        working-directory: ios
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: brew install xcodegen
+      - run: xcodegen generate
+      - name: Build and run only ArchiveRecoveryTests on an available iPhone simulator
+        run: |
+          set -euo pipefail
+          id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if ".iOS-" in k for d in ds if d["name"].startswith("iPhone")))')
+          xcodebuild test -project OpenCircuit.xcodeproj -scheme OpenCircuit \
+            -configuration Debug -destination "platform=iOS Simulator,id=$id" \
+            -only-testing:OpenCircuitTests/ArchiveRecoveryTests \
+            -parallel-testing-enabled NO

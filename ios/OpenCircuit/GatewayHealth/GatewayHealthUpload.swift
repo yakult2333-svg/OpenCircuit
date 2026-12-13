@@ -39,8 +39,8 @@ import OpenCircuitKit
 //
 // STEPS come from StoredDaily (the per-day running total), NOT StoredStepSample (interval
 // deltas): each upload emits one cumulative day-snapshot per stored day, timestamped at
-// assembly time, so the server and the health page can always take the LATEST snapshot
-// and must never sum them. Resting HR has no stored column and stays out of v1.
+// assembly time. The ID carries the day. Preserve evidence of decreases and never
+// sum snapshots. Resting HR has no stored column and stays out of v1.
 //
 // The token lives in the iOS Keychain, never in source, UserDefaults, logs or exports.
 // UI state shows sync time / counts / error category only — never health values.
@@ -120,6 +120,7 @@ final class GatewayHealthUpload: ObservableObject {
     @Published private(set) var lastError: String? = nil
     @Published private(set) var lastSuccessAt: Date? = nil
     @Published private(set) var lastRoundCount = 0
+    @Published private(set) var stepWarning: String?
 
     func refreshPublishedState() {
         let ts = defaults.double(forKey: Keys.lastSuccess)
@@ -244,19 +245,46 @@ final class GatewayHealthUpload: ObservableObject {
         let dailyFrom = cursorEpoch > 0
             ? Date(timeIntervalSince1970: cursorEpoch).addingTimeInterval(-24 * 3600)
             : now.addingTimeInterval(-3 * 24 * 3600)
-        for day in try store.dailies(from: dailyFrom, to: now) {
-            guard day.steps > 0 else { continue }
-            let dayStamp = Self.nightStamp(day.day)
+        guard let ring = RingScanner.persistedActiveRingID, UUID(uuidString: ring) != nil else {
+            stepWarning = "无法确认当前戒指，本轮跳过步数。"
+            return (rows, maxStart)
+        }
+        let scope = Self.shortHash(endpointString + "|" + ring.lowercased())
+        let today = Calendar.current.startOfDay(for: now)
+        let window = Calendar.current.date(byAdding: .day, value: -6, to: today) ?? today
+        let lower = fullScan ? window : max(window, dailyFrom)
+        let days: [StoredDaily]
+        do { days = try store.dailies(from: lower, to: now) } catch {
+            stepWarning = "本机步数暂时不可读，已跳过步数，将在下一轮重试。"
+            return (rows, maxStart)
+        }
+        // A day that vanished entirely cannot be found by iterating live rows.
+        let firstFullDay = Calendar.current.startOfDay(for: lower)
+        let firstStamp = Self.nightStamp(firstFullDay == lower ? firstFullDay :
+            (Calendar.current.date(byAdding: .day, value: 1, to: firstFullDay) ?? today))
+        let todayStamp = Self.nightStamp(today)
+        let plan: (send: [(String, Int)], flagged: [String])
+        do {
+            plan = try GatewayStepGuard.prepare(days.map { (Self.nightStamp($0.day), $0.steps) },
+                window: Self.nightStamp(window), first: firstStamp, today: todayStamp,
+                load: { try GatewayStepGuard.load(scope) },
+                save: { try $0.save(scope) })
+        } catch {
+            stepWarning = "无法读写步数保护记录，本轮跳过步数。"
+            return (rows, maxStart)
+        }
+        for (dayStamp, count) in plan.send {
             let epochMs = Int64(now.timeIntervalSince1970 * 1000)
             rows.append(UploadSample(
                 id: "oc1:steps:\(dayStamp):\(epochMs)",
                 timestamp: Self.stamp(now),
                 metric: "steps",
-                value: .number(Double(day.steps)),
+                value: .number(Double(count)),
                 unit: "count",
                 source: "opencircuit",
                 kind: "derived"))
         }
+        stepWarning = plan.flagged.isEmpty ? nil : "步数减少或缺失，已暂停上传这些日期的步数（\(plan.flagged.joined(separator: "、"))）。请核对历史数据。"
         return (rows, maxStart)
     }
 
@@ -498,7 +526,10 @@ final class GatewayHealthUpload: ObservableObject {
                 let previous = defaults.double(forKey: Keys.daytimeCursor)
                 defaults.set(max(previous, newest.timeIntervalSince1970), forKey: Keys.daytimeCursor)
             }
-            if let maxStart { defaults.set(maxStart.timeIntervalSince1970, forKey: Keys.sampleCursor) }
+            if let maxStart {
+                defaults.set(max(defaults.double(forKey: Keys.sampleCursor), maxStart.timeIntervalSince1970),
+                             forKey: Keys.sampleCursor)
+            }
             // Oversized sleep stays unconfirmed without blocking unrelated readings.
             if oversized { throw UploadError.sleepTooLarge }
             if let maxUpdated {

@@ -20,6 +20,8 @@ struct GatewayHealthSyncView: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            ArchiveRecoverySection()
+
             if enabled {
                 Section("服务器") {
                     TextField("上传地址", text: $endpoint)
@@ -46,6 +48,11 @@ struct GatewayHealthSyncView: View {
                 Section("状态") {
                     LabeledContent("最近成功", value: uploader.lastSuccessAt?.formatted(date: .numeric, time: .shortened) ?? "从未")
                     LabeledContent("上一轮样本数", value: "\(uploader.lastRoundCount)")
+                    if let warning = uploader.stepWarning {
+                        Text(warning).font(.footnote).foregroundStyle(.orange)
+                    }
+                    Text("本机钥匙串按服务器和戒指保存最近 7 天准备上传的步数上限。当天总数低于记录时暂停该日步数，追平后自动恢复。卸载或更换签名后可能失效。")
+                        .font(.caption).foregroundStyle(.secondary)
                     if let error = uploader.lastError {
                         LabeledContent("最近错误", value: error)
                             .foregroundStyle(.orange)
