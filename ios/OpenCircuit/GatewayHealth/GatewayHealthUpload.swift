@@ -16,8 +16,7 @@ import OpenCircuitKit
 // assembled", not "the server confirmed". Three independent cursors live in UserDefaults:
 //   • sampleCursor — the latest `StoredSample.start` the server has CONFIRMED (a full
 //     round of batches returned 200). The next round re-reads from cursor − 72 h; the
-//     server's idempotency absorbs the overlap, so a crash between batches never loses
-//     samples and never duplicates rows.
+//     client skips only confirmed IDs. Lost acknowledgements replay against server dedup.
 //   • daytimeCursor — newest confirmed daytime temperature (60 s overlap).
 //   • sleepCursor records checked progress only. Per-night receipts decide what
 //     needs sending. Only a change to the wire content creates a new revision.
@@ -66,6 +65,7 @@ struct GatewaySleepLedger: Codable, Equatable {
     }
 
     static func reset(in defaults: UserDefaults = .standard) {
+        GatewayReadingReceipts.reset(in: defaults)
         defaults.removeObject(forKey: key)
         defaults.removeObject(forKey: "ghu.sleepCursor")
     }
@@ -107,7 +107,28 @@ final class GatewayHealthUpload: ObservableObject {
     }
     static let defaultEndpoint = "https://reverie.snatsu.site/health/ingest"
 
-    private var defaults: UserDefaults { .standard }
+    private let defaults: UserDefaults
+    private let readToken: @MainActor () -> String?
+    private let activeRing: @MainActor () -> String?
+    private let openStore: @MainActor () throws -> LocalStore
+    private let clock: () -> Date
+    private let send: @MainActor (URLRequest) async throws -> (Data, URLResponse)
+
+    init(defaults: UserDefaults = .standard,
+         readToken: @escaping @MainActor () -> String? = { KeychainToken.read() },
+         activeRing: @escaping @MainActor () -> String? = { RingScanner.persistedActiveRingID },
+         openStore: @escaping @MainActor () throws -> LocalStore = { try OpenCircuitApp.backgroundStore() },
+         clock: @escaping () -> Date = { Date() },
+         send: @escaping @MainActor (URLRequest) async throws -> (Data, URLResponse) = {
+             try await URLSession.shared.data(for: $0)
+         }) {
+        self.defaults = defaults
+        self.readToken = readToken
+        self.activeRing = activeRing
+        self.openStore = openStore
+        self.clock = clock
+        self.send = send
+    }
     var isEnabled: Bool { defaults.bool(forKey: Keys.enabled) }
     var endpointString: String {
         let raw = defaults.string(forKey: Keys.endpoint) ?? Self.defaultEndpoint
@@ -156,6 +177,16 @@ final class GatewayHealthUpload: ObservableObject {
         let schema = 1
         let device = "iphone"
         let samples: [UploadSample]
+    }
+
+    private struct Acknowledgement: Decodable {
+        let received: Int
+        let inserted: Int
+        let duplicates: Int
+
+        func covers(_ count: Int) -> Bool {
+            received == count && (0...count).contains(inserted) && duplicates == count - inserted
+        }
     }
 
     private enum UploadError: LocalizedError {
@@ -245,7 +276,7 @@ final class GatewayHealthUpload: ObservableObject {
         let dailyFrom = cursorEpoch > 0
             ? Date(timeIntervalSince1970: cursorEpoch).addingTimeInterval(-24 * 3600)
             : now.addingTimeInterval(-3 * 24 * 3600)
-        guard let ring = RingScanner.persistedActiveRingID, UUID(uuidString: ring) != nil else {
+        guard let ring = activeRing(), UUID(uuidString: ring) != nil else {
             stepWarning = "无法确认当前戒指，本轮跳过步数。"
             return (rows, maxStart)
         }
@@ -290,12 +321,13 @@ final class GatewayHealthUpload: ObservableObject {
 
     // Daytime readings live in a separate table and never advance the ring history cursor.
     // A short overlap covers writes at the boundary. Stable IDs make retries idempotent.
-    private func collectDaytime(store: LocalStore, now: Date, manual: Bool) throws
+    private func collectDaytime(store: LocalStore, now: Date, manual: Bool, cold: Bool) throws
         -> (rows: [UploadSample], newest: Date?) {
         let cursor = defaults.double(forKey: Keys.daytimeCursor)
-        let from = manual || cursor <= 0
-            ? now.addingTimeInterval(manual ? -7 * 86400 : -3 * 86400)
-            : Date(timeIntervalSince1970: cursor - 60)
+        let initial = now.addingTimeInterval(-3 * 86400)
+        let start = cursor > 0 ? Date(timeIntervalSince1970: cursor - 60) : initial
+        // A different destination must not inherit only the tail of the old one's day.
+        let from = manual ? now.addingTimeInterval(-7 * 86400) : (cold ? min(initial, start) : start)
         var rows: [UploadSample] = []
         var newest: Date?
         for reading in try store.daytimeTemperatures(from: from, to: now) {
@@ -326,7 +358,7 @@ final class GatewayHealthUpload: ObservableObject {
     }
 
     private func sleepScope(_ endpoint: String) -> String {
-        Self.shortHash(endpoint + "|" + (RingScanner.persistedActiveRingID ?? "iphone"))
+        Self.shortHash(endpoint + "|" + (activeRing() ?? "iphone"))
     }
 
     private func collectSleep(store: LocalStore, now: Date, manual: Bool, ledger: inout GatewaySleepLedger)
@@ -434,10 +466,12 @@ final class GatewayHealthUpload: ObservableObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.httpBody = try JSONEncoder().encode(Batch(samples: rows))
-        let (_, response) = try await URLSession.shared.data(for: request)
+        let (body, response) = try await send(request)
         guard let http = response as? HTTPURLResponse else { throw UploadError.notJSON }
         switch http.statusCode {
-        case 200: return
+        case 200:
+            guard let ack = try? JSONDecoder().decode(Acknowledgement.self, from: body),
+                  ack.covers(rows.count) else { throw UploadError.notJSON }
         case 409: throw UploadError.conflict
         default: throw UploadError.http(http.statusCode)
         }
@@ -450,12 +484,12 @@ final class GatewayHealthUpload: ObservableObject {
     /// `manual: true` does a 7-day full scan (catch-up after long gaps or a fresh pairing).
     func synchronize(manual: Bool = false, daytimeOnly: Bool = false) async {
         guard isEnabled, !isSyncing else { return }
-        guard let token = KeychainToken.read(), !token.isEmpty else {
+        guard let token = readToken(), !token.isEmpty else {
             defaults.set("token_missing", forKey: Keys.lastError)
             refreshPublishedState()
             return
         }
-        guard let store = try? OpenCircuitApp.backgroundStore() else {
+        guard let store = try? openStore() else {
             defaults.set("store_unavailable", forKey: Keys.lastError)
             refreshPublishedState()
             return
@@ -469,20 +503,33 @@ final class GatewayHealthUpload: ObservableObject {
             }
         }
         do {
-            let now = Date()
-            let daytime = try collectDaytime(store: store, now: now, manual: manual)
+            let now = clock()
             let endpoint = endpointString
-            var rows = daytime.rows
+            let scope = sleepScope(endpoint)
+            let full = !daytimeOnly || manual
+            var dayReceipts = GatewayReadingReceipts(.daytime, scope: scope, now: now, defaults: defaults)
+            let daytime = try collectDaytime(store: store, now: now, manual: manual, cold: dayReceipts.cold)
+            let dayCut = Self.stamp((daytime.newest ?? now).addingTimeInterval(-60))
+            var rows = daytime.rows.filter {
+                dayReceipts.needsUpload(id: $0.id, manual: manual, retain: $0.timestamp >= dayCut)
+            }
+            var readingReceipts: GatewayReadingReceipts?
             var maxStart: Date?
             var maxUpdated: Date?
             var sleepGroups: [SleepGroup] = []
             var reserved: GatewaySleepLedger?
             var oversized = false
-            if !daytimeOnly || manual {
+            if full {
                 let samples = try collectSamples(store: store, now: now, fullScan: manual)
-                rows += samples.rows
+                var receipts = GatewayReadingReceipts(.readings, scope: scope, now: now, defaults: defaults)
+                let cut = Self.stamp((samples.maxStart ?? now).addingTimeInterval(-GatewayReadingReceipts.lifetime))
+                rows += samples.rows.filter {
+                    // Never suppress cumulative step snapshots or sleep revisions.
+                    $0.kind != "measured" || receipts.needsUpload(id: $0.id, manual: manual,
+                                                                  retain: $0.timestamp >= cut)
+                }
+                readingReceipts = receipts
                 maxStart = samples.maxStart
-                let scope = sleepScope(endpoint)
                 let old = GatewaySleepLedger.load(from: defaults)
                 var ledger = old.flatMap { $0.scope == scope ? $0 : nil }
                     ?? GatewaySleepLedger(scope: scope, started: now, sequence: old?.sequence ?? 0)
@@ -497,9 +544,11 @@ final class GatewayHealthUpload: ObservableObject {
             // Regular batches retain their original order. Each sleep group has its
             // own transaction, so an unrelated retry cannot strand a partial night.
             for batch in try makeBatches(rows) {
+                guard scope == sleepScope(endpoint) else { throw UploadError.scopeChanged }
                 try await post(batch, token: token, endpoint: endpoint)
             }
             for group in sleepGroups {
+                guard scope == sleepScope(endpoint) else { throw UploadError.scopeChanged }
                 do {
                     try await post(group.rows, token: token, endpoint: endpoint)
                 } catch UploadError.conflict {
@@ -513,6 +562,7 @@ final class GatewayHealthUpload: ObservableObject {
                 }
             }
             guard endpointString == endpoint else { throw UploadError.badEndpoint }
+            guard scope == sleepScope(endpoint), readToken() == token else { throw UploadError.scopeChanged }
             if var ledger = reserved {
                 guard ledger.scope == sleepScope(endpoint), GatewaySleepLedger.load(from: defaults) == ledger
                     else { throw UploadError.scopeChanged }
@@ -521,7 +571,10 @@ final class GatewayHealthUpload: ObservableObject {
                     try ledger.save(to: defaults)
                 }
             }
-            // Every batch confirmed — NOW, and only now, the cursors move.
+            // Every posted batch was acknowledged. An unsent oversized sleep
+            // revision stays pending independently, as before.
+            dayReceipts.confirm()
+            readingReceipts?.confirm()
             if let newest = daytime.newest {
                 let previous = defaults.double(forKey: Keys.daytimeCursor)
                 defaults.set(max(previous, newest.timeIntervalSince1970), forKey: Keys.daytimeCursor)
@@ -530,7 +583,6 @@ final class GatewayHealthUpload: ObservableObject {
                 defaults.set(max(defaults.double(forKey: Keys.sampleCursor), maxStart.timeIntervalSince1970),
                              forKey: Keys.sampleCursor)
             }
-            // Oversized sleep stays unconfirmed without blocking unrelated readings.
             if oversized { throw UploadError.sleepTooLarge }
             if let maxUpdated {
                 defaults.set(max(defaults.double(forKey: Keys.sleepCursor), maxUpdated.timeIntervalSince1970),
@@ -599,6 +651,9 @@ enum KeychainToken {
 
     @discardableResult
     static func save(_ token: String) -> Bool {
+        // Credentials can change without the URL changing. A replay on the
+        // next round is also safe if the keychain update itself fails.
+        GatewayReadingReceipts.reset(in: .standard)
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,

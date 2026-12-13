@@ -63,7 +63,7 @@ struct GatewayHealthSyncView: View {
                         Label(uploader.isSyncing ? "同步中…" : "立即同步（7 天全扫）", systemImage: "arrow.triangle.2.circlepath")
                     }
                     .disabled(uploader.isSyncing)
-                    Text("断网或服务器不可达时会保留待传数据，下次同步、回到前台或点这里自动重试；重复上传不会在服务器产生重复记录。")
+                    Text("自动同步会跳过服务器已确认的读数。断网或未收到完整回执时会重试。「立即同步」会重新发送近 7 天的读数，供补传和核对。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }

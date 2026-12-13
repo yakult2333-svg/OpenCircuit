@@ -1,4 +1,4 @@
-name: RingConn recovery simulator tests only
+name: RingConn reading receipts and recovery tests
 on:
   push:
     branches: [review/ringconn-rc01-1213]
@@ -17,26 +17,31 @@ jobs:
         with:
           persist-credentials: false
       - run: brew install xcodegen
-      - name: Generate full application with just the recovery test source
+      - name: Generate full application with selected upload and recovery tests
         run: |
           python3 - <<'PY'
           from pathlib import Path
           project = Path("project.yml")
           spec = project.read_text()
           source = "      - path: OpenCircuitTests\n"
-          case = Path("OpenCircuitTests/ArchiveRecoveryTests.swift")
-          assert spec.count(source) == 1 and case.is_file()
-          project.write_text(spec.replace(source, f"      - path: {case}\n"))
+          cases = [Path("OpenCircuitTests") / f"{name}.swift" for name in
+                   ["GatewayReadingTests", "GatewaySleepLedgerTests", "ArchiveRecoveryTests"]]
+          assert spec.count(source) == 1 and all(case.is_file() for case in cases)
+          project.write_text(spec.replace(source, "".join(f"      - path: {case}\n" for case in cases)))
           PY
           xcodegen generate
           grep -q 'ArchiveRecoveryTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
+          grep -q 'GatewayReadingTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
           ! grep -q 'TodayVitalsLoaderTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
-      - name: Build and run only ArchiveRecoveryTests on an available iPhone simulator
+      - name: Run simulated uploads, recovery and sleep receipts on iPhone
         run: |
           set -euo pipefail
           id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if ".iOS-" in k for d in ds if d["name"].startswith("iPhone")))')
           xcodebuild test -project OpenCircuit.xcodeproj -scheme OpenCircuit \
             -configuration Debug -destination "platform=iOS Simulator,id=$id" \
             -only-testing:OpenCircuitTests/ArchiveRecoveryTests \
+            -only-testing:OpenCircuitTests/GatewayReadingTests \
+            -only-testing:OpenCircuitTests/GatewaySleepLedgerTests \
             -parallel-testing-enabled NO | tee "$RUNNER_TEMP/recovery.log"
-          grep -E 'Executed 6 tests?, with 0 failures' "$RUNNER_TEMP/recovery.log"
+          grep -E 'Executed 13 tests?, with 0 failures' "$RUNNER_TEMP/recovery.log"
+          grep -F R1_WIRE "$RUNNER_TEMP/recovery.log"
