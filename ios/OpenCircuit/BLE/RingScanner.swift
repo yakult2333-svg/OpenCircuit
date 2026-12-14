@@ -480,6 +480,7 @@ final class RingScanner: NSObject {
     /// KEEP the standing hint (the ordinary reconnect captures at `didDisconnect`, then tears down
     /// again at `didConnect` with `session` already nil).
     private func teardownSession(reason: HistoryDrainPlan.TeardownReason) {
+        session?.noteHistoryTeardown(reason)
         session?.stopLiveMonitoring()
         // Read BEFORE `invalidate()` cancels `syncTask` (#reconnect): cancellation is cooperative —
         // `drainChannel` only notices it on its next check, asynchronously — so this is the last

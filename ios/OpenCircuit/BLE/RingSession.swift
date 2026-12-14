@@ -27,6 +27,28 @@ let ringLog = Logger(subsystem: "com.standardsoftwaresolutions.opencircuit", cat
 @MainActor
 final class RingSession: NSObject {
     private let observability = ObservabilityStore()
+    private static var historyRetry = HistoryDrainRetry()
+    private let sessionTag = String(UUID().uuidString.prefix(6))
+    @ObservationIgnored private var automaticHistoryOpen = false
+    @ObservationIgnored private var lastPeriodicDecision: HistoryDrainRetry.Decision?
+    @ObservationIgnored private(set) var lastAutomaticDrainUnanswered = false
+
+    private func noteHistory(_ detail: String) {
+        observability.recordMetricEvent(source: "history-cadence", detail: "session=\(sessionTag) \(detail)")
+    }
+
+    /// A replaced session clears syncing before finalizeSync. The old task must
+    /// never advance the clock or overwrite a newer session's outcome.
+    func noteHistoryTeardown(_ reason: HistoryDrainPlan.TeardownReason) {
+        let ring = peripheral.identifier
+        if reason == .userDisconnected || reason == .switchingRing {
+            Self.historyRetry.clear(ring)
+        } else if reason.capturesResumeHint, syncing, automaticHistoryOpen, bulkRecords.isEmpty,
+                  Self.historyRetry.interrupt(ring: ring, completed: drainTraces, active: activeDrainTrace,
+                    now: Date(), saver: UserDefaults.standard.bool(forKey: Self.batterySaverEnabledKey)) {
+            noteHistory("interrupted=\(reason.rawValue) cadence=unchanged")
+        }
+    }
 
     enum LiveMode { case hr, spo2 }
 
@@ -1475,12 +1497,13 @@ final class RingSession: NSObject {
         guard ready, !monitoring, !livePreparing, !workoutHolding, syncTask == nil else { return false }
         let saver = UserDefaults.standard.bool(forKey: Self.batterySaverEnabledKey)
         let night = isInSleepWindow
-        let cadenceDue = gotDataFrame
-            && HistoryDrainCadence.isDue(lastDrainAt: epochArchiveStore.lastDrainAt,
-                                         now: Date(), isNight: night, batterySaver: saver)
-        guard HistoryDrainCadence.shouldDrain(.automatic, inSleepWindow: night,
-                                              clockQuiet: drainClockQuiet, isDue: cadenceDue)
-        else { return false }
+        let decision = Self.historyRetry.decision(ring: peripheral.identifier, store: epochArchiveStore,
+            now: Date(), gotFrame: gotDataFrame, night: night, clockQuiet: drainClockQuiet, saver: saver)
+        if decision != lastPeriodicDecision {
+            lastPeriodicDecision = decision
+            noteHistory("periodic=\(decision.rawValue) ready=\(ready)")
+        }
+        guard decision == .due, canWriteCommands else { return false }
         ringLog.notice("sync: periodic history drain (\(night ? "night?!" : "daytime / wake catch-up", privacy: .public), trigger=\(trigger ?? "keepalive", privacy: .public))")
         pendingDrainTrigger = trigger
         syncHistory()
@@ -3947,6 +3970,8 @@ final class RingSession: NSObject {
     /// - Parameter request: set for a `syncHistory` drain. Only those pull a pending backlog first
     ///   (decision 103b), and only `.manual` asks without the overnight floor (103c).
     private func performHistoryDrain(allDayOnly: Bool = false, request: HistoryDrainCadence.Request? = nil) async {
+        automaticHistoryOpen = false
+        lastAutomaticDrainUnanswered = false
         // Backgrounded drain (#119): hold an assertion and remember what woke us — this drain
         // must deliver its own results (Health flush + morning notification) because the
         // foreground pipelines (ContentView's onChange(syncing) mirror) don't run suspended.
@@ -4030,6 +4055,7 @@ final class RingSession: NSObject {
         bulkFinalized = false                    // fresh capture — uncommitted until finalizeSync
         historySamples.removeAll()
         drainTraces.removeAll()
+        automaticHistoryOpen = request == .automatic && !allDayOnly
         drainLastOpenedChannel = nil
         nightRecordsOnOtherChannels = 0
         activeDrainTrace = nil
@@ -4645,6 +4671,7 @@ final class RingSession: NSObject {
     /// multi-night) union to LAST night so staging never picks the prior night (`findSleep` returns
     /// the earliest block) or a daytime nap.
     private func commitDrainedRecords() {
+        Self.historyRetry.clear(peripheral.identifier)
         epochArchiveStore.recordDrain()
         var anomalies = DecodeAnomaly.detect(records: bulkRecords)
         if DecodeAnomaly.hasSustainedTemperatureAnomaly(nightTemperatureLog.map(\.celsius)) {
@@ -5025,15 +5052,18 @@ final class RingSession: NSObject {
         guard syncing else { return }
         persistDiagnosticsCaptureIfDirty()
         if bulkRecords.isEmpty {
-            // An empty poll (the periodic cadence fires even with nothing un-synced) brings no new
-            // epochs — nothing to stitch. Stamp the cadence clock and finalize WITHOUT re-staging /
-            // re-saving / re-flushing, so a periodic drain doesn't churn the stored night.
-            epochArchiveStore.recordDrain()
-            ringLog.notice("sync: FINALIZE records=0 (no re-stage; cadence stamped)")
-            print("[OC] sync FINALIZE records=0 (ring empty)")
-            syncStatus = steps != nil
-                ? String(localized: "Up to date — last night is likely already in the vitals dashboard. The ring clears history after each sync, so nothing new to fetch.")
-                : String(localized: "No data received — make sure the ring is on your finger and nearby.")
+            lastAutomaticDrainUnanswered = Self.historyRetry.finishEmpty(
+                ring: peripheral.identifier, store: epochArchiveStore, automatic: automaticHistoryOpen,
+                traces: drainTraces, now: Date(), saver: UserDefaults.standard.bool(forKey: Self.batterySaverEnabledKey))
+            noteHistory(lastAutomaticDrainUnanswered ? "unanswered cadence=unchanged" : "empty cadence=advanced")
+            ringLog.notice("sync: FINALIZE records=0 unanswered=\(self.lastAutomaticDrainUnanswered)")
+            if lastAutomaticDrainUnanswered {
+                syncStatus = String(localized: "No response from ring")
+            } else {
+                syncStatus = steps != nil
+                    ? String(localized: "Up to date — last night is likely already in the vitals dashboard. The ring clears history after each sync, so nothing new to fetch.")
+                    : String(localized: "No data received — make sure the ring is on your finger and nearby.")
+            }
             recordHistorySyncEvidence(nightRow: nil)
         } else {
             commitDrainedRecords()
@@ -5339,6 +5369,7 @@ extension RingSession: CBPeripheralDelegate {
                 }
             }
             self.ready = (self.notifyChar != nil && self.writeChar != nil)
+            self.noteHistory("ready=\(self.ready)")
             ringLog.notice("ready=\(self.ready) (notify=\(self.notifyChar != nil), write=\(self.writeChar != nil))")
             if self.ready {
                 self.startKeepalive()      // continuous descriptor polling (temp/steps/battery)

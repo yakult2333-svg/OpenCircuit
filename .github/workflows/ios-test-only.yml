@@ -1,4 +1,4 @@
-name: RingConn reading receipts and recovery tests
+name: RingConn background scheduling and history retry tests
 on:
   push:
     branches: [review/ringconn-rc01-1213]
@@ -17,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - run: brew install xcodegen
-      - name: Generate full application with selected upload and recovery tests
+      - name: Generate full application with selected background and sync tests
         run: |
           python3 - <<'PY'
           from pathlib import Path
@@ -25,23 +25,28 @@ jobs:
           spec = project.read_text()
           source = "      - path: OpenCircuitTests\n"
           cases = [Path("OpenCircuitTests") / f"{name}.swift" for name in
-                   ["GatewayReadingTests", "GatewaySleepLedgerTests", "ArchiveRecoveryTests"]]
+                   ["BackgroundCompatibilityTests", "BackgroundRefreshSchedulerTests",
+                    "GatewayReadingTests", "GatewaySleepLedgerTests", "ArchiveRecoveryTests"]]
           assert spec.count(source) == 1 and all(case.is_file() for case in cases)
           project.write_text(spec.replace(source, "".join(f"      - path: {case}\n" for case in cases)))
           PY
           xcodegen generate
           grep -q 'ArchiveRecoveryTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
           grep -q 'GatewayReadingTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
+          grep -q 'HistoryDrainRetry.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
+          grep -q 'BackgroundCompatibilityTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
           ! grep -q 'TodayVitalsLoaderTests.swift in Sources' OpenCircuit.xcodeproj/project.pbxproj
-      - name: Run simulated uploads, recovery and sleep receipts on iPhone
+      - name: Run background scheduling, retry and sync tests on iPhone Simulator
         run: |
           set -euo pipefail
           id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; print(next(d["udid"] for k,ds in sorted(json.load(sys.stdin)["devices"].items(),reverse=True) if ".iOS-" in k for d in ds if d["name"].startswith("iPhone")))')
           xcodebuild test -project OpenCircuit.xcodeproj -scheme OpenCircuit \
             -configuration Debug -destination "platform=iOS Simulator,id=$id" \
             -only-testing:OpenCircuitTests/ArchiveRecoveryTests \
+            -only-testing:OpenCircuitTests/BackgroundRefreshSchedulerTests \
+            -only-testing:OpenCircuitTests/BackgroundCompatibilityTests \
             -only-testing:OpenCircuitTests/GatewayReadingTests \
             -only-testing:OpenCircuitTests/GatewaySleepLedgerTests \
             -parallel-testing-enabled NO | tee "$RUNNER_TEMP/recovery.log"
-          grep -E 'Executed 13 tests?, with 0 failures' "$RUNNER_TEMP/recovery.log"
+          grep -E 'Executed 26 tests?, with 0 failures' "$RUNNER_TEMP/recovery.log"
           grep -F R1_WIRE "$RUNNER_TEMP/recovery.log"

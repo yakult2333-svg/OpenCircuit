@@ -482,14 +482,28 @@ final class GatewayHealthUpload: ObservableObject {
     /// One full round: collect → batch → post → advance cursors ONLY on full success.
     /// Safe to call from any trigger; concurrent rounds collapse onto `isSyncing`.
     /// `manual: true` does a 7-day full scan (catch-up after long gaps or a fresh pairing).
-    func synchronize(manual: Bool = false, daytimeOnly: Bool = false) async {
+    func synchronize(manual: Bool = false, daytimeOnly: Bool = false, queuedAt: Date? = nil) async {
         guard isEnabled, !isSyncing else { return }
+        // One bounded breadcrumb per regular round. Never log values, endpoint,
+        // identifiers, token or server error text. No extra network operation.
+        let started = Date()
+        var result = "failed"
+        defer {
+            if !daytimeOnly || manual {
+                let wait = max(0, Int(started.timeIntervalSince(queuedAt ?? started)))
+                let elapsed = max(0, Int(Date().timeIntervalSince(started) * 1000))
+                ObservabilityStore(defaults).recordMetricEvent(source: "gateway-round",
+                    detail: "manual=\(manual) waitSec=\(wait) runMs=\(elapsed) result=\(result)")
+            }
+        }
         guard let token = readToken(), !token.isEmpty else {
+            result = "token_missing"
             defaults.set("token_missing", forKey: Keys.lastError)
             refreshPublishedState()
             return
         }
         guard let store = try? openStore() else {
+            result = "store_unavailable"
             defaults.set("store_unavailable", forKey: Keys.lastError)
             refreshPublishedState()
             return
@@ -590,6 +604,7 @@ final class GatewayHealthUpload: ObservableObject {
             }
             defaults.set(Date().timeIntervalSince1970, forKey: Keys.lastSuccess)
             defaults.removeObject(forKey: Keys.lastError)
+            result = lastRoundCount == 0 ? "nothing_due" : "acknowledged"
         } catch {
             defaults.set(error.localizedDescription, forKey: Keys.lastError)
         }
@@ -600,11 +615,13 @@ final class GatewayHealthUpload: ObservableObject {
     /// a drain that persists samples then sleep produces ONE round, not two.
     private var triggerTask: Task<Void, Never>?
     private var scheduledAt: Date?
+    private var queuedAt: Date?
     private var syncAfterCurrent = false
     // A live/regular trigger upgrades a queued daytime-only upload, never the reverse.
     private var needsFullSync = false
     func syncSoon(delay: TimeInterval = 10, daytimeOnly: Bool = false) {
         guard isEnabled else { return }
+        if queuedAt == nil { queuedAt = Date() }
         if !daytimeOnly { needsFullSync = true }
         guard !syncAfterCurrent else { return }
         // Keep the earliest deadline so a live heart-rate save never waits behind daytime batching.
@@ -624,7 +641,9 @@ final class GatewayHealthUpload: ObservableObject {
             }
             let onlyDay = !needsFullSync
             needsFullSync = false
-            await synchronize(daytimeOnly: onlyDay)
+            let queued = queuedAt
+            queuedAt = nil
+            await synchronize(daytimeOnly: onlyDay, queuedAt: queued)
         }
     }
 }

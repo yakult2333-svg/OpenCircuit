@@ -223,6 +223,7 @@ enum DiagnosticsReport {
     /// Section 4b: background scheduling. Shared by the ring's bundle and the strap's.
     static func backgroundSchedulingSection(_ observability: ObservabilityStore, format: (Date?) -> String) -> [String] {
         var s: [String] = ["# Background scheduling"]
+        s.append("  Task bindings: \(BackgroundRefreshScheduler.Bindings.installed.summary)")
         s.append("  Last (re)scheduled: \(format(observability.bgLastScheduled))")
         // `hrv-pool` (#185 gate) and `sleep-sync` were being recorded but never surfaced — this
         // filter is the only thing that reaches a tester, and os_log does not. A permanently
@@ -241,6 +242,15 @@ enum DiagnosticsReport {
         if bgLog.isEmpty { s.append("  (no scheduling events recorded)") }
         for r in bgLog.prefix(24) {
             s.append("  \(format(r.date))  \(r.source)  \(r.detail)")
+        }
+        let delivery = observability.metricRecords()
+            .filter { $0.source == "history-cadence" || $0.source == "gateway-round" }
+            .sorted { $0.date > $1.date }
+        if !delivery.isEmpty {
+            s.append("# History cadence and upload results")
+            for r in delivery.prefix(24) {
+                s.append("  \(format(r.date))  \(r.source)  \(r.detail)")
+            }
         }
         return s
     }

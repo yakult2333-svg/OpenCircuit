@@ -1817,8 +1817,8 @@ struct ContentView: View {
         // i.e. a session swap. Both 2026-08-04 testers hit that row while the ring was actively
         // streaming a full night at them, which is precisely the misdirection that hid this bug.
         //
-        // A drain that ran and found nothing is a SUCCESS (the periodic empty poll is the healthy
-        // common case) — only "no drain ran at all" is a failure.
+        // An acknowledged empty poll is healthy. An unanswered automatic attempt
+        // must not advance the successful-sync timestamp.
         let traces = session?.lastDrainTraces ?? []
         let pages = traces.reduce(0) { $0 + $1.page4CCount + $1.page47Count }
         let records = traces.reduce(0) { $0 + $1.recordsAdded }
@@ -1845,7 +1845,8 @@ struct ContentView: View {
         }
         let kind: TaskRecord.Kind = UIApplication.shared.applicationState == .active
             ? .foreground : .backgroundSync
-        observability.recordSyncOutcome(kind: kind, success: ranADrain, detail: detail)
+        let answered = ranADrain && session?.lastAutomaticDrainUnanswered != true
+        observability.recordSyncOutcome(kind: kind, success: answered, detail: detail)
         refreshObservability()
     }
 

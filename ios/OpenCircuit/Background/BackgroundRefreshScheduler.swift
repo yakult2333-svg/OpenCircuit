@@ -22,6 +22,46 @@ struct BackgroundRefreshScheduler {
     /// (commonly overnight while charging), so this improves the odds of a real background HR
     /// lock but does NOT guarantee a daytime one.
     static let processingIdentifier = "com.standardsoftwaresolutions.opencircuit.bgprocessing"
+
+    /// Some installers rewrite both the bundle ID and the permitted task names.
+    /// Others rewrite only the bundle ID. Match the actual declaration, never a suffix alone.
+    struct Binding {
+        let name: String
+        let source: String
+        let valid: Bool
+
+        init(original: String, suffix: String, bundleID: String?, allowed: [String]) {
+            let installed = bundleID.map { $0 + suffix }
+            let matches = Set(allowed.filter { $0 == original || $0 == installed })
+            valid = matches.count == 1
+            // A rejected binding never reaches register, cancel or submit.
+            name = valid ? matches.first! : original
+            source = valid ? (name == original ? "original" : "installed")
+                           : (matches.isEmpty ? "missing" : "ambiguous")
+        }
+    }
+
+    struct Bindings {
+        static let installed = Bindings(info: Bundle.main.infoDictionary ?? [:])
+        let refresh: Binding
+        let processing: Binding
+        let summary: String
+
+        init(info: [String: Any]) {
+            let id = info["CFBundleIdentifier"] as? String
+            let allowed = info["BGTaskSchedulerPermittedIdentifiers"] as? [String] ?? []
+            let modes = Set(info["UIBackgroundModes"] as? [String] ?? [])
+            refresh = Binding(original: BackgroundRefreshScheduler.identifier,
+                              suffix: ".bgrefresh", bundleID: id, allowed: allowed)
+            processing = Binding(original: BackgroundRefreshScheduler.processingIdentifier,
+                                 suffix: ".bgprocessing", bundleID: id, allowed: allowed)
+            summary = "refresh=\(refresh.source) processing=\(processing.source) "
+                + "fetch=\(modes.contains("fetch")) process=\(modes.contains("processing")) "
+                + "ble=\(modes.contains("bluetooth-central"))"
+        }
+    }
+
+    let bindings: Bindings
     /// Ask for the processing task less often than the app refresh — it's the heavier, longer
     /// run, and iOS coalesces/throttles these regardless.
     static let processingInterval: TimeInterval = 60 * 60
@@ -34,7 +74,9 @@ struct BackgroundRefreshScheduler {
     init(scheduler: BGTaskScheduling = BGTaskScheduler.shared,
          now: @escaping () -> Date = Date.init,
          window: @escaping (Date) -> DateInterval? = BackgroundRefreshScheduler.defaultWindow,
-         pendingDefaults: UserDefaults = .standard) {
+         pendingDefaults: UserDefaults = .standard,
+         bindings: Bindings = .installed) {
+        self.bindings = bindings
         self.scheduler = scheduler
         self.now = now
         self.window = window
@@ -56,8 +98,9 @@ struct BackgroundRefreshScheduler {
 
     @discardableResult
     func register(launchHandler: @escaping (BGTask) -> Void) -> Bool {
-        scheduler.register(
-            forTaskWithIdentifier: Self.identifier,
+        guard bindings.refresh.valid else { return false }
+        return scheduler.register(
+            forTaskWithIdentifier: bindings.refresh.name,
             using: nil,
             launchHandler: launchHandler
         )
@@ -65,21 +108,22 @@ struct BackgroundRefreshScheduler {
 
     @discardableResult
     func registerProcessing(launchHandler: @escaping (BGTask) -> Void) -> Bool {
-        scheduler.register(
-            forTaskWithIdentifier: Self.processingIdentifier,
+        guard bindings.processing.valid else { return false }
+        return scheduler.register(
+            forTaskWithIdentifier: bindings.processing.name,
             using: nil,
             launchHandler: launchHandler
         )
     }
 
     func makeRequest() -> BGAppRefreshTaskRequest {
-        let request = BGAppRefreshTaskRequest(identifier: Self.identifier)
+        let request = BGAppRefreshTaskRequest(identifier: bindings.refresh.name)
         request.earliestBeginDate = aimedDate(fallbackInterval: Self.refreshInterval)
         return request
     }
 
     func makeProcessingRequest() -> BGProcessingTaskRequest {
-        let request = BGProcessingTaskRequest(identifier: Self.processingIdentifier)
+        let request = BGProcessingTaskRequest(identifier: bindings.processing.name)
         request.earliestBeginDate = aimedDate(fallbackInterval: Self.processingInterval)
         // It needs the longer WINDOW, not the charger — a daytime HR read shouldn't require power.
         // (iOS still tends to defer processing tasks to charging/idle, but we don't mandate it.)
@@ -98,7 +142,7 @@ struct BackgroundRefreshScheduler {
 
     @discardableResult
     func schedule() -> Bool {
-        submit(makeRequest(), cancelIdentifier: Self.identifier, label: "refresh")
+        submit(makeRequest(), binding: bindings.refresh, label: "refresh")
     }
 
     /// Submit the processing request, unless the one already pending aims at about the same time or
@@ -109,13 +153,14 @@ struct BackgroundRefreshScheduler {
     func scheduleProcessing() -> Bool {
         let request = makeProcessingRequest()
         let aim = request.earliestBeginDate ?? now()
-        if Self.keepsPendingProcessing(pending: pendingProcessingAim(), newAim: aim, now: now()) {
+        if bindings.processing.valid,
+           Self.keepsPendingProcessing(pending: pendingProcessingAim(), newAim: aim, now: now()) {
             return true
         }
-        let submitted = submit(request, cancelIdentifier: Self.processingIdentifier, label: "processing")
+        let submitted = submit(request, binding: bindings.processing, label: "processing")
         if submitted {
             pendingDefaults.set(aim, forKey: Self.pendingProcessingAimKey)
-            pendingDefaults.set(Self.currentBuild, forKey: Self.pendingProcessingBuildKey)
+            pendingDefaults.set(processingCacheScope, forKey: Self.pendingProcessingBuildKey)
         } else {
             pendingDefaults.removeObject(forKey: Self.pendingProcessingAimKey)
         }
@@ -125,7 +170,7 @@ struct BackgroundRefreshScheduler {
     /// When the processing request this app last submitted comes due. Only trusted from the same
     /// build: an update may not keep pending requests, and resubmitting once costs nothing.
     private func pendingProcessingAim() -> Date? {
-        guard pendingDefaults.string(forKey: Self.pendingProcessingBuildKey) == Self.currentBuild else { return nil }
+        guard pendingDefaults.string(forKey: Self.pendingProcessingBuildKey) == processingCacheScope else { return nil }
         return pendingDefaults.object(forKey: Self.pendingProcessingAimKey) as? Date
     }
 
@@ -138,8 +183,9 @@ struct BackgroundRefreshScheduler {
 
     static let pendingProcessingAimKey = "bg.processing.pendingAim.v1"
     static let pendingProcessingBuildKey = "bg.processing.pendingAimBuild.v1"
-    private static var currentBuild: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+    private var processingCacheScope: String {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
+        return build + ":" + bindings.processing.name
     }
 
     /// The Helio Strap only (#233 item 5): the next app-refresh request at `date`, at least a minute
@@ -149,9 +195,9 @@ struct BackgroundRefreshScheduler {
     /// unchanged.
     @discardableResult
     func scheduleRefresh(notBefore date: Date) -> Bool {
-        let request = BGAppRefreshTaskRequest(identifier: Self.identifier)
+        let request = BGAppRefreshTaskRequest(identifier: bindings.refresh.name)
         request.earliestBeginDate = max(date, now().addingTimeInterval(Self.minimumRefreshDelay))
-        return submit(request, cancelIdentifier: Self.identifier, label: "refresh (strap night margin)")
+        return submit(request, binding: bindings.refresh, label: "refresh (strap night margin)")
     }
 
     /// `scheduleRefresh(notBefore:)`'s floor.
@@ -165,15 +211,20 @@ struct BackgroundRefreshScheduler {
     /// exactly how "no background sync ever runs" hides. We now persist success/failure (+ the
     /// named reason) so the export can trace it.
     @discardableResult
-    private func submit(_ request: BGTaskRequest, cancelIdentifier: String, label: String) -> Bool {
-        scheduler.cancel(taskRequestWithIdentifier: cancelIdentifier)
+    private func submit(_ request: BGTaskRequest, binding: Binding, label: String) -> Bool {
+        guard binding.valid, request.identifier == binding.name else {
+            ObservabilityStore(pendingDefaults).recordMetricEvent(
+                source: "bgschedule", detail: "\(label): skipped binding=\(binding.source)")
+            return false
+        }
+        scheduler.cancel(taskRequestWithIdentifier: request.identifier)
         do {
             try scheduler.submit(request)
-            ObservabilityStore().recordMetricEvent(
+            ObservabilityStore(pendingDefaults).recordMetricEvent(
                 source: "bgschedule", detail: "\(label): submitted ok (earliest \(Self.stamp(request)))")
             return true
         } catch {
-            ObservabilityStore().recordMetricEvent(
+            ObservabilityStore(pendingDefaults).recordMetricEvent(
                 source: "bgschedule", detail: "\(label): SUBMIT FAILED — \(Self.describe(error))")
             #if DEBUG
             print("Unable to schedule background \(label): \(error)")
@@ -188,14 +239,20 @@ struct BackgroundRefreshScheduler {
     /// granting (throttle/conditions), not a wiring bug. Uses the real scheduler singleton (a
     /// device-only diagnostic), so it reflects true system state, not an injected test mock.
     func probePendingRequests() {
+        let names = bindings
         BGTaskScheduler.shared.getPendingTaskRequests { requests in
-            let summary = requests.isEmpty
-                ? "NONE queued (submit is failing, or iOS dropped them)"
-                : requests.map { req in
-                    "\(req.identifier)@\(req.earliestBeginDate.map(Self.iso) ?? "asap")"
-                }.joined(separator: ", ")
+            let summary = Self.pendingSummary(requests, bindings: names)
             ObservabilityStore().recordMetricEvent(source: "bgpending", detail: summary)
         }
+    }
+
+    static func pendingSummary(_ requests: [BGTaskRequest], bindings: Bindings) -> String {
+        func status(_ binding: Binding) -> String {
+            guard binding.valid else { return binding.source }
+            guard let request = requests.first(where: { $0.identifier == binding.name }) else { return "none" }
+            return request.earliestBeginDate.map(iso) ?? "asap"
+        }
+        return "refresh=\(status(bindings.refresh)) processing=\(status(bindings.processing))"
     }
 
     /// Human-readable reason for a `BGTaskScheduler` submit failure so the log names the actual
@@ -209,7 +266,7 @@ struct BackgroundRefreshScheduler {
         switch ns.code {
         case 1:  return "unavailable — Background App Refresh is off/restricted for this app or device"
         case 2:  return "tooManyPendingTaskRequests"
-        case 3:  return "notPermitted — identifier missing from BGTaskSchedulerPermittedIdentifiers, or submitted after launch"
+        case 3:  return "notPermitted (BGTaskSchedulerErrorDomain 3) — check permitted identifiers and background modes"
         default: return "BGTaskScheduler code \(ns.code): \(ns.localizedDescription)"
         }
     }

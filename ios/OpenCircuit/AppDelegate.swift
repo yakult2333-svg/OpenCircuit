@@ -42,7 +42,7 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
         // registered too late — either way no background task of that kind can EVER run, and this is
         // the line in the Diagnostics export that would say so.
         ObservabilityStore().recordMetricEvent(
-            source: "bgregister", detail: "refresh=\(refreshRegistered) processing=\(processingRegistered)")
+            source: "bgregister", detail: "refresh=\(refreshRegistered) processing=\(processingRegistered) \(scheduler.bindings.summary)")
 
         // Re-instantiate the CBCentralManager (with its restore identifier) during launch so
         // iOS can deliver state restoration — including when it relaunches us in the
